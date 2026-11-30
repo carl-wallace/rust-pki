@@ -1442,11 +1442,9 @@ async fn generate_and_validate(
                     &fresh_uris,
                     &download_folder,
                     &mut cert_source,
-                    if uri_threshold == 0 {
-                        0
-                    } else {
-                        uri_threshold - 1
-                    },
+                    // Skips exactly the URIs earlier passes fetched: uri_threshold is set to
+                    // fresh_uris.len() right after each fetch, before any new URIs are collected.
+                    uri_threshold,
                     &mut lmm,
                     &mut blocklist,
                     cps.get_time_of_interest(),
