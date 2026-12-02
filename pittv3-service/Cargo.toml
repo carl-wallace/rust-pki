@@ -51,7 +51,9 @@ pittv3-gui-lib = { path = "../pittv3-gui-lib", default-features = false, feature
 pittv3-relay = { path = "../pittv3-relay" }
 
 actix-files = "0.7.4"
-actix-web = "4.13.0"
+# Defaults minus `cookies`: the service holds no sessions, and the feature pulls in cookie 0.16,
+# which actix-web 4.x still requires (GHSA-8wcq-xq25-7fhm is fixed only in 0.18.3).
+actix-web = { version = "4.13.0", default-features = false, features = ["macros", "compress-brotli", "compress-gzip", "compress-zstd", "http2", "unicode", "compat", "ws"] }
 base64 = "0.23.1"
 # Store material is held as `Bytes` rather than `Vec<u8>` so serving a store is a reference count
 # rather than a copy: the Mozilla CA store alone is 6.6 MB, and it is served on every selection.
