@@ -1,6 +1,7 @@
 //! Contains utility functions related to downloading artifacts from URIs
 //!
 
+#[cfg(feature = "remote")]
 use crate::*;
 
 // Both moved to `util::pdv_utilities`, beside the other URI collectors, so they build without `std`.
