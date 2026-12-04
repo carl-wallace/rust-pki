@@ -199,7 +199,7 @@ impl CertificateFetcher for CapiMirror<'_> {
         pe: &PkiEnvironment,
         uris: &[String],
         cert_source: &mut CertSource,
-    ) -> certval::Result<()> {
+    ) -> Result<()> {
         self.inner.add_downloaded_certs(pe, cert_source);
         let before = cert_source.len();
         let r = self.inner.fetch(pe, uris, cert_source).await;
