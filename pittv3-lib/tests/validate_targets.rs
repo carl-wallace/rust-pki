@@ -40,7 +40,7 @@ fn build_pe(flavor: &str, cps: &CertificationPathSettings) -> PkiEnvironment {
     });
     cert_source.initialize(cps).unwrap();
     cert_source.find_all_partial_paths(&pe, cps);
-    pe.add_certificate_source(Box::new(cert_source));
+    pe.set_certificate_source(cert_source);
 
     pe
 }
@@ -56,7 +56,7 @@ fn validate_targets_report_shapes() {
     let flavor = "PKITS_data_p256/certs";
     let mut cps = base_settings();
     cps.set_check_revocation_status(false);
-    let pe = build_pe(flavor, &cps);
+    let mut pe = build_pe(flavor, &cps);
 
     let targets = vec![
         (
@@ -75,7 +75,7 @@ fn validate_targets_report_shapes() {
     };
 
     let report = tokio_test::block_on(validate_targets(
-        &pe,
+        &mut pe,
         &cps,
         &targets,
         &ValidateOpts::default(),
@@ -178,7 +178,7 @@ fn validate_targets_no_paths_are_explained() {
     )];
 
     let report = tokio_test::block_on(validate_targets(
-        &pe,
+        &mut pe,
         &cps,
         &targets,
         &ValidateOpts::default(),
@@ -203,9 +203,9 @@ fn validate_targets_no_paths_are_explained() {
     );
 
     // a target that does find a path carries no diagnosis
-    let pe = build_pe(flavor, &cps);
+    let mut pe = build_pe(flavor, &cps);
     let report = tokio_test::block_on(validate_targets(
-        &pe,
+        &mut pe,
         &cps,
         &targets,
         &ValidateOpts::default(),
@@ -221,7 +221,7 @@ fn validate_targets_revocation_undetermined_rollup() {
     let flavor = "PKITS_data_p256/certs";
     let mut cps = base_settings();
     cps.set_check_revocation_status(true);
-    let pe = build_pe(flavor, &cps);
+    let mut pe = build_pe(flavor, &cps);
 
     let targets = vec![(
         "valid".to_string(),
@@ -231,7 +231,7 @@ fn validate_targets_revocation_undetermined_rollup() {
     // no revocation artifacts are available, so the path passes RFC 5280 checks but revocation
     // status cannot be determined -- the rollup reports that as its own outcome
     let report = tokio_test::block_on(validate_targets(
-        &pe,
+        &mut pe,
         &cps,
         &targets,
         &ValidateOpts::default(),
@@ -265,7 +265,7 @@ fn validate_targets_stapled_crls() {
     let crl_flavor = "PKITS_data_2048/crls";
     let mut cps = base_settings();
     cps.set_check_revocation_status(true);
-    let pe = build_pe(flavor, &cps);
+    let mut pe = build_pe(flavor, &cps);
 
     let crls = vec![
         read_example(crl_flavor, "TrustAnchorRootCRL.crl"),
@@ -285,7 +285,7 @@ fn validate_targets_stapled_crls() {
 
     // without stapled CRLs revocation status cannot be determined
     let report = tokio_test::block_on(validate_targets(
-        &pe,
+        &mut pe,
         &cps,
         &targets,
         &ValidateOpts::default(),
@@ -301,7 +301,7 @@ fn validate_targets_stapled_crls() {
         crls,
         ..Default::default()
     };
-    let report = tokio_test::block_on(validate_targets(&pe, &cps, &targets, &opts, None));
+    let report = tokio_test::block_on(validate_targets(&mut pe, &cps, &targets, &opts, None));
 
     let valid = &report.targets[0];
     assert_eq!(valid.status, TargetStatus::Valid);

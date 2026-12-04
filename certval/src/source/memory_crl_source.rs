@@ -26,23 +26,29 @@ use crate::{
     PDVCertificate, Result,
 };
 
-/// A CRL and the issuer name it was published under, decoded once when it is added.
+/// A CRL and what deciding whether it may cover a certificate needs, decoded once when it is
+/// added.
 struct StoredCrl {
     /// The CRL as retrieved.
     bytes: Vec<u8>,
     /// Issuer name, compared against a certificate's issuer.
     issuer: Name,
+    /// Scope, distribution point and authority, for `crl_covers_cert`.
+    #[cfg(feature = "revocation")]
+    info: crate::CrlInfo,
     /// What the environment orders and filters this CRL by, with its position here as the index.
     candidate: CrlCandidate,
 }
 
 /// CRLs held in memory, for a caller that obtains revocation data itself.
 ///
-/// **This answers with candidates, not with judgments.** [`get_crls`](CrlSource::get_crls) matches
-/// on issuer name alone — deliberately not on scope, validity or signature — because
-/// `process_crl` checks all three on everything handed back and tolerates a CRL that turns out not
-/// to apply. A superset is therefore correct here and a subset is not, which is what makes the
-/// cheap comparison the right one.
+/// **This answers with candidates, not with judgments.** [`get_crls`](CrlSource::get_crls) returns
+/// the CRLs in scope for the certificate, by the test `process_crl` applies (CRL issuer,
+/// distribution points, and the certificate and CRL types), so a source holding many CRLs from one
+/// issuer, partitioned or delta, does not hand all of them over to be read and rejected one by one.
+/// Validity and signature are not checked here: `process_crl` checks those on everything handed
+/// back. Without the `revocation` feature, where nothing processes a CRL, the issuer name is the
+/// only test.
 ///
 /// Cloning shares the contents: a clone can be registered on a [`PkiEnvironment`] while the caller
 /// keeps one to add to as retrievals complete, so CRLs accumulate without the environment being
@@ -93,6 +99,10 @@ impl MemoryCrlSource {
         let Ok(header) = CertificateListHeader::from_der(bytes) else {
             return false;
         };
+        #[cfg(feature = "revocation")]
+        let Ok(info) = crate::get_crl_info_from_header(&header) else {
+            return false;
+        };
         self.crls.with_write(|crls| {
             if crls.iter().any(|c| c.bytes == bytes) {
                 return;
@@ -101,6 +111,8 @@ impl MemoryCrlSource {
             crls.push(StoredCrl {
                 bytes: bytes.to_vec(),
                 issuer: crl.tbs_cert_list.issuer.clone(),
+                #[cfg(feature = "revocation")]
+                info,
                 candidate: CrlCandidate::from_header(&header, index),
             });
         });
@@ -118,6 +130,19 @@ impl MemoryCrlSource {
     }
 }
 
+impl StoredCrl {
+    /// Whether this CRL may cover `cert`: its issuer, and with the `revocation` feature the scope
+    /// test `process_crl` applies. The name comparison runs first because it is the cheaper test
+    /// and rejects most CRLs.
+    fn may_cover(&self, cert: &PDVCertificate) -> bool {
+        let issued_by = compare_names(&self.issuer, cert.decoded().tbs_certificate().issuer());
+        #[cfg(feature = "revocation")]
+        return issued_by && crate::revocation::crl::crl_covers_cert(cert, &self.info).is_ok();
+        #[cfg(not(feature = "revocation"))]
+        issued_by
+    }
+}
+
 impl CrlSource for MemoryCrlSource {
     fn get_all_crls(&self) -> Result<Vec<Vec<u8>>> {
         Ok(self
@@ -126,23 +151,21 @@ impl CrlSource for MemoryCrlSource {
     }
 
     fn get_crls(&self, cert: &PDVCertificate) -> Result<Vec<Vec<u8>>> {
-        let issuer = cert.decoded().tbs_certificate().issuer();
         Ok(self.crls.with_read(|crls| {
             crls.iter()
-                .filter(|c| compare_names(&c.issuer, issuer))
+                .filter(|c| c.may_cover(cert))
                 .map(|c| c.bytes.clone())
                 .collect()
         }))
     }
 
-    /// Describes the CRLs matching on issuer name, as `get_crls` does, without copying them. Each
-    /// candidate's index is the CRL's position here, which stays valid because CRLs are only ever
-    /// added.
+    /// Describes the CRLs that may cover `cert`, as `get_crls` selects them, without copying them.
+    /// Each candidate's index is the CRL's position here, which stays valid because CRLs are only
+    /// ever added.
     fn get_crl_candidates(&self, cert: &PDVCertificate) -> Result<Vec<CrlCandidate>> {
-        let issuer = cert.decoded().tbs_certificate().issuer();
         Ok(self.crls.with_read(|crls| {
             crls.iter()
-                .filter(|c| compare_names(&c.issuer, issuer))
+                .filter(|c| c.may_cover(cert))
                 .map(|c| c.candidate.clone())
                 .collect()
         }))
@@ -267,6 +290,29 @@ mod tests {
             "nor is a certificate"
         );
         assert!(source.is_empty());
+    }
+
+    /// PKITS deltaCRLCA1 publishes a complete CRL and a delta CRL under one issuer name. Only the
+    /// complete one can answer for a certificate it issued, so only it is a candidate; a source
+    /// holding every CRL an issuer publishes does not hand all of them over to be read and refused.
+    #[cfg(feature = "revocation")]
+    #[test]
+    fn a_crl_out_of_scope_for_the_certificate_is_not_a_candidate() {
+        const BASE: &[u8] =
+            include_bytes!("../../tests/examples/PKITS_data_2048/crls/deltaCRLCA1CRL.crl");
+        const DELTA: &[u8] =
+            include_bytes!("../../tests/examples/PKITS_data_2048/crls/deltaCRLCA1deltaCRL.crl");
+        const EE: &[u8] =
+            include_bytes!("../../tests/examples/PKITS_data_2048/certs/ValiddeltaCRLTest2EE.crt");
+
+        let source = MemoryCrlSource::new();
+        assert!(source.add(DELTA));
+        assert!(source.add(BASE));
+        assert_eq!(source.len(), 2);
+
+        let ee = parse_cert(EE, "ValiddeltaCRLTest2EE.crt").expect("fixture parses");
+        assert_eq!(source.get_crls(&ee).unwrap(), [BASE.to_vec()]);
+        assert_eq!(source.get_crl_candidates(&ee).unwrap().len(), 1);
     }
 
     /// Clones share one set of CRLs: an environment holds one while the caller keeps another to add

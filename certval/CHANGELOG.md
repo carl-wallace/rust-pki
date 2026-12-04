@@ -6,6 +6,66 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 and are retained as history. None was published to crates.io. For what the crate does now,
 see the most recent entry.*
 
+## [0.2.0-rc.5]
+
+### Added
+- Added dynamic path building support to certval, using code adapted from the dynamic building support
+  from pittv3. The desktop and CLI versions of pittv3 have been updated to use certval's dynamic building.
+  The WASM version did not change to use certval owing to the reliance on the backend service for fetching.
+- `BuildAndValidate` builds and validates paths for a set of targets against the certificate
+  source the caller set on the `PkiEnvironment`. `StopAt::FirstValid` stops work on a target at
+  its first validated path; `StopAt::Exhausted` validates every path found. Two modes are
+  provided: `run` (async, fetching between passes) and `run_local` (synchronous, a single pass
+  without fetching). `run` returns a `DynamicBuildSummary` saying what the loop did and why it
+  stopped; what each path concluded is told to the observer. Both, along with
+  `build_and_validate`, `CertificateFetcher` and `NoFetcher`, are available in builds without
+  `std`, where `run` checks revocation as `run_local` does, using local and stapled sources, and
+  reports no path timings.
+- The caller can customize behavior using four new traits: `BuildObserver`, `LocalBuildObserver`,
+  `Stapler` and `CertificateFetcher`. The `BuildObserver` and `LocalBuildObserver` traits receive
+  information about each path that is processed in the form of a `PathRecord`. This can be used to
+  implement logging. `BuildObserver` is async, and can support URI checking as each path is
+  validated. `LocalBuildObserver` is sync and cannot support URI checking. The `NoObserver`
+  implementation has been provided when no post-processing is desired. `Stapler` can be used to
+  add revocation data to a path prior to validation. `StapledRevocationData` is provided for this
+  purpose. The `NoStapler` implementation is available when stapling support is not desired. The
+  `CertificateFetcher` trait defines support for fetching certificates during dynamic
+  certification path building. `HttpCertificateFetcher` is available under the `remote` feature
+  and retrieves artifacts from the network, saving them in memory (`new`) or in a download folder
+  between runs (`with_download_folder`). `NoFetcher` is provided for when fetching is not desired.
+- `validate_one_path` and `validate_one_path_local` each validate one path, with trust anchor
+  constraints enforced per configuration and revocation checked per configuration and available
+  features. `validate_one_path` requires `std` and can check revocation status using remote
+  sources when `remote` is enabled. `validate_one_path_local` is available with or without `std`
+  and checks revocation status using local and stapled sources.
+- `build_and_validate` provides a simple API for executing a single `BuildAndValidate` run for one target,
+  returning a `BuildOutcome` with every path tried.
+- `PkiEnvironment::set_certificate_source` sets the certificate source dynamic building reads and
+  adds fetched certificates to, alongside any added with `add_certificate_source`;
+  `certificate_source` and `take_certificate_source` read and remove it, and
+  `clear_certificate_sources` clears it with the rest. Dynamic building needs the set source to be
+  the only one: otherwise it makes its first pass and stops with
+  `DynamicBuildStop::MultipleCertificateSources`. Path building and the certificate lookups
+  (`get_paths_for_target`, `get_certificates`, `get_cert_by_name`, `get_intermediates`,
+  `get_intermediates_by_skid`) consult every source, each building paths among its own
+  certificates.
+- `PkiEnvironment::set_certificate_source` sets a certificate source alongside any added with
+  `add_certificate_source`; `certificate_source` and `take_certificate_source` read and remove it,
+  and `clear_certificate_sources` clears it with the rest. Path building and the certificate
+  lookups (`get_paths_for_target`, `get_certificates`, `get_cert_by_name`, `get_intermediates`,
+  `get_intermediates_by_skid`) consult every source, each building paths among its own
+  certificates; a non-zero `threshold` is meaningful only when one source is registered. Dynamic
+  building adds what it fetches to the set source and needs it to be the only one: otherwise it
+  makes its first pass and stops with `DynamicBuildStop::MultipleCertificateSources`.
+- `CertSource::merge` and `CertSource::merge_cbor` add another source's certificates, compared by
+  content, without its partial paths.
+
+### Changed
+- `collect_uris_from_aia_and_sia_from_ta` and `collect_uris_from_aia_and_sia_for_graph_build` now
+  build without `std`.
+- `MemoryCrlSource` now returns only the CRLs whose scope covers the provided certificate, using the
+  same check CRL processing applies, rather than every CRL whose issuer name matches.
+
 ## [0.2.0-rc.4]
 
 ### Added

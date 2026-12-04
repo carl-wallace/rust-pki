@@ -1,12 +1,14 @@
 //! Contains utility functions related to downloading artifacts from URIs
 //!
 
-use const_oid::db::rfc5912::{
-    ID_AD_CA_ISSUERS, ID_AD_CA_REPOSITORY, ID_PE_AUTHORITY_INFO_ACCESS, ID_PE_SUBJECT_INFO_ACCESS,
-};
-use x509_cert::ext::pkix::name::GeneralName;
-
 use crate::*;
+
+// Both moved to `util::pdv_utilities`, beside the other URI collectors, so they build without `std`.
+// Re-exported here so the paths they were published under, through this module and `builder`, keep
+// resolving.
+pub use crate::util::pdv_utilities::{
+    collect_uris_from_aia_and_sia_for_graph_build, collect_uris_from_aia_and_sia_from_ta,
+};
 
 #[cfg(feature = "remote")]
 use log::{debug, error, info};
@@ -466,6 +468,7 @@ pub async fn fetch_to_buffer(
         .as_deref()
         .map(read_fetched_artifacts)
         .unwrap_or_default();
+    let artifacts_as_read = artifacts.clone();
 
     let client = match pe.http_client() {
         Ok(client) => client,
@@ -693,58 +696,15 @@ pub async fn fetch_to_buffer(
         }
     }
 
+    // Written only when a URI's record changed, so a fetch that wrote nothing new leaves the folder
+    // exactly as it found it: something keyed on the folder's contents, such as pittv3's graph
+    // cache, sees a change only when there is one.
     if let Some(p) = artifacts_path.as_deref() {
-        write_fetched_artifacts(p, &artifacts);
+        if artifacts != artifacts_as_read {
+            write_fetched_artifacts(p, &artifacts);
+        }
     }
     Ok(())
-}
-
-/// `collect_uris_from_aia_and_sia_for_graph_build` accepts an array of optional certs and populates
-/// an array of strings representing unique http and https URIs from AIA or SIA extensions found in
-/// the certs.
-///
-/// The array features optional slots because buffers that don't parse when deserializing are set to
-/// None to keep the indices in sync. A start index serves to avoid re-reviewing certificates when
-/// processing URIs in a loop until no additional certificates are found.
-pub fn collect_uris_from_aia_and_sia_for_graph_build(
-    certs: &[Option<PDVCertificate>],
-    uris: &mut Vec<String>,
-    start_index: usize,
-) {
-    for c in certs.iter().skip(start_index).flatten() {
-        collect_uris_from_aia_and_sia(c, uris);
-    }
-}
-
-/// `collect_uris_from_aia_and_sia_from_ta` accepts a trust anchor and returns a vector of unique
-/// http and https URIs retrieved from AIA and/or SIA extensions, if present.
-pub fn collect_uris_from_aia_and_sia_from_ta(cert: &PDVTrustAnchorChoice, uris: &mut Vec<String>) {
-    let aia_ext = cert.get_extension(&ID_PE_AUTHORITY_INFO_ACCESS);
-    if let Ok(Some(PDVExtension::AuthorityInfoAccessSyntax(aia))) = aia_ext {
-        for ad in &aia.0 {
-            if ID_AD_CA_ISSUERS == ad.access_method {
-                if let GeneralName::UniformResourceIdentifier(uri) = &ad.access_location {
-                    let s = uri.to_string();
-                    if !uris.contains(&s) && s.starts_with("http") {
-                        uris.push(uri.to_string());
-                    }
-                }
-            }
-        }
-    }
-    let sia_ext = cert.get_extension(&ID_PE_SUBJECT_INFO_ACCESS);
-    if let Ok(Some(PDVExtension::SubjectInfoAccessSyntax(sia))) = sia_ext {
-        for ad in &sia.0 {
-            if ID_AD_CA_REPOSITORY == ad.access_method {
-                if let GeneralName::UniformResourceIdentifier(uri) = &ad.access_location {
-                    let s = uri.to_string();
-                    if !uris.contains(&s) && s.starts_with("http") {
-                        uris.push(uri.to_string());
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

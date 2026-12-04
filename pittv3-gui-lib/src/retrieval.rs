@@ -36,7 +36,7 @@ use der::Encode;
 // Deciding which certificate a response answers about lives in pittv3-lib so the command line and
 // the browser cannot answer it differently; see [`pittv3_lib::ocsp_match`].
 #[cfg(feature = "revocation")]
-use pittv3_lib::ocsp_match::{answers_about, cert_ids_from_response};
+use pittv3_lib::ocsp_match::{cert_ids_from_response, covers_certificate};
 
 use crate::validate::{candidate_certs_in, maybe_pem, PreparedValidation};
 
@@ -566,7 +566,7 @@ pub fn staple_uploaded_ocsp(
                     continue;
                 }
                 examined += 1;
-                if !answers_about(&answered, cert, issuer) {
+                if !covers_certificate(&answered, cert, issuer) {
                     continue;
                 }
                 sink.insert(key.clone(), response.to_vec());
@@ -813,7 +813,7 @@ mod tests {
     /// for a reason that has nothing to do with matching a response.
     #[cfg(feature = "revocation")]
     #[test]
-    fn a_real_ocsp_response_is_matched_to_the_certificate_it_answers_about() {
+    fn a_real_ocsp_response_is_matched_to_the_certificate_it_covers() {
         use crate::validate::prepare_validation;
         use certval::TimeOfInterest;
 

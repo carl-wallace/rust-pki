@@ -370,7 +370,7 @@ fn preload_crls_keeps_the_registered_issuers_crls() {
         let mut pe = PkiEnvironment::new();
         pe.populate_5280_pki_environment();
         pe.add_trust_anchor_source(Box::new(ta_source));
-        pe.add_certificate_source(Box::new(cert_source));
+        pe.set_certificate_source(cert_source);
         pe.add_crl_source(Box::new(Arc::clone(&store)));
         assert_eq!(
             store.get_status(&ee, ca.decoded(), toi),

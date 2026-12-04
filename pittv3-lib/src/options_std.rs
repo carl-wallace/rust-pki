@@ -135,7 +135,7 @@ use crate::inspect::{InspectReport, Inspected};
 use crate::prepared_graph::PreparedGraph;
 use crate::report::{ReportTotals, TargetReport, ValidationReport};
 use crate::retained::{RetainedPath, RetainedRun};
-use crate::stats::{PVStats, PathValidationStats, PathValidationStatsGroup};
+use crate::stats::{PathValidationStats, PathValidationStatsGroup};
 use crate::std_utils::*;
 use crate::time::{apply_time_of_interest, time_of_interest_from_secs};
 use crate::uri_check::UriCheckReports;
@@ -176,6 +176,41 @@ const CAPI_TA_STORE_PARTIAL: &str =
      yet hold the one this target needs. Check the store for the target's root -- in PowerShell, \
      Get-ChildItem Cert:\\LocalMachine\\Root -- and note that the current user's view of a store \
      includes the machine's roots as well as any added for the user.";
+
+/// A fetcher that copies what it fetches from the network into a writable CAPI store, so a later run
+/// can start from it. The copy is made after the inner fetch rather than through the pool the fetch
+/// writes to, because the pool is also what the builder reads from: the certificates have to land
+/// there whether or not the store accepts them, and a failed write should cost the next run a
+/// re-fetch, not this one its path.
+///
+/// The download folder's certificates are added to the pool before the count the copy starts from,
+/// so they are not copied: they are what earlier runs fetched, not what this one did, and they can
+/// include certificates no path this run builds goes near.
+#[cfg(all(windows, feature = "capi", feature = "remote"))]
+struct CapiMirror<'a> {
+    inner: HttpCertificateFetcher,
+    sink: Option<&'a mut CapiCertStore>,
+}
+
+#[cfg(all(windows, feature = "capi", feature = "remote"))]
+impl CertificateFetcher for CapiMirror<'_> {
+    async fn fetch(
+        &mut self,
+        pe: &PkiEnvironment,
+        uris: &[String],
+        cert_source: &mut CertSource,
+    ) -> certval::Result<()> {
+        self.inner.add_downloaded_certs(pe, cert_source);
+        let before = cert_source.len();
+        let r = self.inner.fetch(pe, uris, cert_source).await;
+        if let Some(sink) = self.sink.as_deref_mut() {
+            for cf in cert_source.get_buffers().into_iter().skip(before) {
+                sink.push(cf);
+            }
+        }
+        r
+    }
+}
 
 /// Normalizes a PEM block so its base64 body is wrapped at the 64 columns that RFC 7468 (and the
 /// strict `pem-rfc7468` decoder) requires. Some CCADB CSV exports wrap the certificate PEM at a
@@ -663,53 +698,18 @@ async fn options_std_inner(
             let mut fresh_uris = vec![];
             cert_source.log_all_aia_and_sia(&mut fresh_uris);
 
+            // Fetched into a pool nobody reads: what this option keeps is the download folder, and
+            // the fetcher writes each certificate there along with the last-modified map and the
+            // blocklist, all in the folder named on the command line.
             #[cfg(feature = "remote")]
-            {
-                let lmm_file = last_modified_map_file(&download_folder);
-                let lmm_file = lmm_file.as_str();
-                let blocklist_file = uri_blocklist_file(&download_folder);
-                let blocklist_file = blocklist_file.as_str();
-
-                if let Some(download_folder) = &args.download_folder {
-                    //let mut buffers: Vec<CertFile> = vec![];
-
-                    let mut blocklist = read_blocklist(blocklist_file);
-                    let mut lmm = read_last_modified_map(lmm_file);
-
-                    let r = fetch_to_buffer(
-                        &pe,
-                        &fresh_uris,
-                        download_folder,
-                        &mut CertSource::default(),
-                        0,
-                        &mut lmm,
-                        &mut blocklist,
-                        cps.get_time_of_interest(),
-                        cps.get_aia_timeout(),
-                        cps.get_max_aia_fetch_bytes(),
-                        cps.get_uri_blocklist_ttl(),
-                    )
-                    .await;
-                    if let Err(e) = r {
-                        error!("Encountered error downloading URIs: {e}");
-                    }
-                    let json_lmm = serde_json::to_string(&lmm);
-                    if !lmm_file.is_empty() {
-                        if let Ok(json_lmm) = &json_lmm {
-                            if let Err(e) = fs::write(lmm_file, json_lmm) {
-                                error!("Unable to write last modified map file: {e}");
-                            }
-                        }
-                    }
-
-                    let json_blocklist = serde_json::to_string(&blocklist);
-                    if !blocklist_file.is_empty() {
-                        if let Ok(json_blocklist) = &json_blocklist {
-                            if let Err(e) = fs::write(blocklist_file, json_blocklist) {
-                                error!("Unable to write blocklist file: {e}");
-                            }
-                        }
-                    }
+            if let Some(download_folder) = &args.download_folder {
+                let mut fetcher =
+                    HttpCertificateFetcher::with_download_folder(&cps, download_folder, false);
+                if let Err(e) = fetcher
+                    .fetch(&pe, &fresh_uris, &mut CertSource::default())
+                    .await
+                {
+                    error!("Encountered error downloading URIs: {e}");
                 }
             }
         }
@@ -1127,21 +1127,6 @@ async fn generate_and_validate(
         validate_opts.ocsp_responses = supplied.ocsp_responses;
     }
 
-    // The pass value governs two actions during the loop. AIA/SIA fetch operations are only
-    // performed on second and subsequent loops. The threshold for evaluating partial paths is set
-    // to zero on first pass only (for subsequent it is the length of buffers vector before
-    // augmenting with AIA/SIA).
-    let mut pass: u8 = 0;
-
-    // define a vector to receive URIs scraped from AIA and SIA extensions.
-    let mut fresh_uris: Vec<String> = vec![];
-
-    // Define index into fresh_uris that serves as starting point when performing fetch operation.
-    // During dynamic building, the loop terminates when the number of fresh URIs observed does not
-    // change from one iteration to the next (or when number of passes exceeds max number of
-    // intermediate CA certs that may appear in a path).
-    let mut uri_threshold = 0;
-
     let mut stats = PathValidationStatsGroup::new();
 
     // Number of certificates the CA folder contributed to the graph, used after the loop to tell a
@@ -1382,160 +1367,33 @@ async fn generate_and_validate(
         info!("Added {added} CA certificate(s) from an InstallRoot stream named as a trust anchor input");
     }
 
-    loop {
-        // What the pool held before this pass did anything. Only fetching adds to it now that the
-        // CA inputs are folded in before the loop, so comparing against this says whether the pass
-        // brought back anything at all.
-        let certs_at_pass_start = cert_source.len();
-
-        // We don't want to return previously returned paths on subsequent passes through the loop.
-        // Since buffers from AIA/SIA are appended to the cert_source.buffers_and_paths.buffers
-        // vector, set a threshold to limit paths returned to the caller when building paths. On
-        // first pass, use zero so all paths are available. On subsequent passes, only use paths
-        // with at least one index above the length of the buffers vector prior to augmentation.
-        let threshold = if 0 == pass { 0 } else { cert_source.len() };
-
-        // Don't do AIA and SIA chasing on first pass (fresh_uris and uri_threshold will be
-        // zero). On subsequent passes, if the number of URIs did not change, then we have
-        // nothing else to try and can exit the loop.
-        if uri_threshold != fresh_uris.len() {
-            #[cfg(feature = "remote")]
-            if args.dynamic_build {
-                let lmm_file = last_modified_map_file(&download_folder);
-                let lmm_file = lmm_file.as_str();
-                let blocklist_file = uri_blocklist_file(&download_folder);
-                let blocklist_file = blocklist_file.as_str();
-
-                // read the last modified map and blocklist once
-                let mut lmm = read_last_modified_map(lmm_file);
-                let mut blocklist = read_blocklist(blocklist_file);
-
-                //let bap_ref = &mut cert_source.buffers_and_paths.buffers;
-                // Skipped when the pass-0 load already took this folder in: `load_ca_inputs` chains
-                // `reuse_downloads`, which is this same folder, whenever --use-downloaded-cas is set.
-                // Reading it twice added the certificates a second time, which changed the pool size
-                // on every pass 1 and so forced a full partial-path search and a multi-megabyte
-                // serialize on every run, whether or not anything had been fetched.
-                if 1 == pass && !args.use_downloaded_cas {
-                    // on first dynamic action, pick up certs from downloads folder
-                    if cert_folder_to_vec(
-                        &pe,
-                        &download_folder,
-                        &mut cert_source,
-                        cps.get_time_of_interest(),
-                    )
-                    .is_err()
-                    {
-                        debug!("Encountered error reading certificates from downloads folder");
-                    }
-                }
-
-                // Where the pool stood before this pass, so the certificates it fetched can be told
-                // from the ones already held and only the new ones offered to the CAPI store.
-                #[cfg(all(windows, feature = "capi"))]
-                let before_fetch = cert_source.len();
-
-                // this could likely return after fetching one URI, but once we're in the dynamic
-                // building soup, we might as well fetch all.
-                let r = fetch_to_buffer(
-                    &pe,
-                    &fresh_uris,
-                    &download_folder,
-                    &mut cert_source,
-                    // Skips exactly the URIs earlier passes fetched: uri_threshold is set to
-                    // fresh_uris.len() right after each fetch, before any new URIs are collected.
-                    uri_threshold,
-                    &mut lmm,
-                    &mut blocklist,
-                    cps.get_time_of_interest(),
-                    cps.get_aia_timeout(),
-                    cps.get_max_aia_fetch_bytes(),
-                    cps.get_uri_blocklist_ttl(),
-                )
-                .await;
-
-                // Mirrored after the pass rather than through the sink handed to `fetch_to_buffer`,
-                // because that sink is also what the builder reads from: the certificates have to
-                // land in the pool whether or not the store accepts them, and a failed write should
-                // cost the next run a re-fetch, not this one its path.
-                #[cfg(all(windows, feature = "capi"))]
-                if let Some(sink) = capi_sink.as_mut() {
-                    for cf in cert_source.get_buffers().into_iter().skip(before_fetch) {
-                        sink.push(cf);
-                    }
-                }
-
-                let json_lmm = serde_json::to_string(&lmm);
-                if !lmm_file.is_empty() {
-                    if let Ok(json_lmm) = &json_lmm {
-                        if fs::write(lmm_file, json_lmm).is_err() {
-                            error!("Unable to write last modified map file",);
-                        }
-                    }
-                }
-
-                let json_blocklist = serde_json::to_string(&blocklist);
-                if !blocklist_file.is_empty() {
-                    if let Ok(json_blocklist) = &json_blocklist {
-                        if fs::write(blocklist_file, json_blocklist).is_err() {
-                            error!("Unable to write blocklist file");
-                        }
-                    }
-                }
-                if let Err(e) = r {
-                    error!("Failed to fetch fresh URIs with {e:?}");
-                    break;
-                }
-            } else if 0 < pass {
-                break;
-            }
-
-            // Save the URI count before doing any validation, which will harvest new URIs
-            uri_threshold = fresh_uris.len();
-        }
-
-        // Nothing arrived this pass, so there is nothing left for the loop to do. `threshold` is the
-        // size of the pool this pass started with, and a path is only returned to the caller when
-        // `above_threshold` finds an index at or above it, which no path can satisfy once the pool
-        // has stopped growing -- so this pass would find zero paths and validate nothing, and the
-        // next pass would do the same.
-        //
-        // The loop had no other way out of that. The fetch block above stops running once the URI
-        // set stops changing, and the `break` for a non-dynamic run lives inside it, so a dynamic
-        // run that has run out of URIs to chase skips the test that would have ended it and keeps
-        // going until the pass cap. Whether that shows up depends on whether some other exit fires
-        // first: a run that finds a definitive answer for every target leaves through the
-        // `all_definitive` break below, while `--validate-all`, or any run that never finds a path,
-        // stays in the loop for the full remaining passes.
-        if 0 < pass && cert_source.len() == threshold {
-            debug!("Nothing was added to the certificate pool on pass {pass}; stopping");
-            break;
-        }
-
-        // Parses whatever this pass appended and reindexes. On pass 0 that is the whole pool; on
-        // later passes only what came back from AIA and SIA, since the source is the same one.
-        //
-        // Skipped entirely on pass 0 for a graph that came out of memory, which arrives parsed and
-        // indexed. `initialize` would find nothing to parse and skip the reindex on its own, so
-        // this is belt and braces rather than the only thing standing between the memory tier and a
-        // full rebuild of both maps -- kept because the guard states the condition here, where the
-        // graph is held, instead of leaving it to a return value in another crate.
-        //TODO refactor to make TaSource.tas and CertSource.certs RefCells with on demand parsing
-        //instead of holding all certs parsed all the time?
-        if !(graph_already_parsed && 0 == pass) {
-            if let Err(e) = cert_source.initialize(&cps) {
+    // Prepared here, before any target is tried, because certval's dynamic building loop uses the
+    // pool as it finds it on its first pass. Parses the whole pool, or nothing for a graph that came
+    // out of memory, which arrives parsed and indexed. `initialize` would find nothing to parse and
+    // skip the reindex on its own, so the guard is belt and braces rather than the only thing standing
+    // between the memory tier and a full rebuild of both maps -- kept because it states the condition
+    // here, where the graph is held, instead of leaving it to a return value in another crate.
+    //TODO refactor to make TaSource.tas and CertSource.certs RefCells with on demand parsing
+    //instead of holding all certs parsed all the time?
+    let pool_ready = match graph_already_parsed {
+        true => true,
+        false => match cert_source.initialize(&cps) {
+            Ok(()) => true,
+            Err(e) => {
                 error!("Failed to populate cert map: {e}");
-                break;
+                false
             }
-        }
+        },
+    };
 
+    if pool_ready {
         // Certificates read from the CA folder arrive with no partial paths, and a path that spans
         // the folder and the store exists only once the two are searched together, so build the
         // graph here rather than take the store's serialized paths as complete. A graph off the
         // cache already carries the result of this search, which is the point of caching it, and so
         // does a store adopted whole above -- neither is cached again here, because neither was
         // built here.
-        if 0 == pass && 0 < ca_folder_certs && !graph_from_cache && !ca_store_paths_adopted {
+        if 0 < ca_folder_certs && !graph_from_cache && !ca_store_paths_adopted {
             cert_source.find_all_partial_paths(&pe, &cps);
             if let Some(fingerprint) = &graph_fingerprint {
                 graph_cache::store(fingerprint, &cert_source);
@@ -1543,155 +1401,104 @@ async fn generate_and_validate(
         }
 
         // Left for the next run over this material, which then neither deserializes nor parses any
-        // of it. Here rather than at the end of the run, and so on pass 0 and before anything has
-        // been fetched, because what is kept has to be what the key describes: the certificates the
-        // run was given, not the ones it went out and got. `graph_cache::store` above is guarded the
-        // same way and for the same reason.
-        if 0 == pass && !graph_already_parsed {
+        // of it. Here, before anything has been fetched, because what is kept has to be what the key
+        // describes: the certificates the run was given, not the ones it went out and got.
+        // `graph_cache::store` above is guarded the same way and for the same reason.
+        if !graph_already_parsed {
             if let Some((prepared, key)) = prepared.zip(graph_fingerprint.as_deref()) {
                 prepared.keep(key.to_string(), &cert_source);
             }
         }
+    }
 
-        // If this is not the first pass, find all partial paths present in buffers_and_paths. If
-        // this is the first pass, we expect this to have been present in the deserialized CBOR.
-        //
-        // Skipped when the pass fetched nothing: searching the same buffers again yields the same
-        // partial paths, which on a revalidation where every fetch comes back 304 was a full search
-        // per pass to discover there was nothing to do. Nothing is serialized here any more -- the
-        // blob only ever existed to be deserialized back into the source at the top of the next
-        // pass, and the source is now the same one.
-        if 0 < pass && cert_source.len() != certs_at_pass_start {
-            cert_source.find_all_partial_paths(&pe, &cps);
+    #[cfg(feature = "remote")]
+    let dynamic = args.dynamic_build;
+    #[cfg(not(feature = "remote"))]
+    let dynamic = false;
 
-            #[cfg(feature = "remote")]
-            if args.dynamic_build {
-                // Iterate over freshly added certs and collect up URIs from AIA and SIA
-                for i in threshold..cert_source.num_certs() {
-                    if let Some(c) = &cert_source.get_cert_at_index(i) {
-                        collect_uris_from_aia_and_sia(c, &mut fresh_uris);
-                    }
-                }
+    if pool_ready {
+        // Every target is read once, before anything is built: the end entity file, then the end
+        // entity folder, then the pool of inputs, each entry of which says for itself whether it is a
+        // certificate or a folder of them. A file reached by more than one of these is one target.
+        let mut targets = TargetSet::new();
+        if let Some(filename) = &args.end_entity_file {
+            targets.add_file(filename, &mut stats);
+        }
+        if let Some(folder) = &args.end_entity_folder {
+            targets.add_folder(folder, &mut stats);
+        }
+        for input in &args.ee_inputs {
+            match Path::new(input).is_dir() {
+                true => targets.add_folder(input, &mut stats),
+                false => targets.add_file(input, &mut stats),
             }
         }
 
-        // add the CertSource instance to the PkiEnvironment as both a source of certificates and
-        // as a path builder
-        pe.add_certificate_source(Box::new(cert_source.clone()));
+        // certval builds, staples, validates, decides when each target is settled and, under
+        // --dynamic-build, fetches between passes, adding what it fetches to the registered pool;
+        // the reporter records what it is told.
+        pe.set_certificate_source(cert_source);
+        let mut stapled = StapledRevocationData::new(
+            &validate_opts.crls,
+            &validate_opts.ocsp_responses,
+            cps.get_time_of_interest(),
+        );
+        let mut reporter = PathReporter::new(
+            &targets,
+            &mut stats,
+            &validate_opts,
+            &cps,
+            retain.then_some(&mut retained),
+            uri_reports.as_mut(),
+        );
+        let bav = BuildAndValidate::new(cps.clone(), stop_at(&validate_opts));
+        let certificates = targets.certificates();
 
-        // perform validation of end entity certificate file or folder. pass in fresh_uris to collect
-        // URIs from any relevant trust anchors.
-        if let Some(filename) = &args.end_entity_file {
-            stats.init_for_target(filename);
-            if let Some(stats_for_file) = stats.get_mut(filename) {
-                if args.validate_all
-                    || (stats_for_file.valid_paths_per_target == 0
-                        && !stats_for_file.target_is_revoked)
-                {
-                    // validate when validating all or we don't have a definitive answer yet
-                    let _ = validate_cert_file(
-                        &pe,
-                        &cps,
-                        filename.as_str(),
-                        stats_for_file,
-                        &validate_opts,
-                        &mut fresh_uris,
-                        threshold,
-                        retain.then_some(&mut retained),
-                        uri_reports.as_mut(),
+        if dynamic {
+            #[cfg(feature = "remote")]
+            {
+                // Skips the download folder's certificates when the pool already holds them:
+                // `load_ca_inputs` reads that same folder whenever --use-downloaded-cas is set, and
+                // reading it twice grew the pool on the first fetch whether or not anything was
+                // fetched.
+                let http = HttpCertificateFetcher::with_download_folder(
+                    &cps,
+                    &download_folder,
+                    !args.use_downloaded_cas,
+                );
+                #[cfg(all(windows, feature = "capi"))]
+                let mut fetcher = CapiMirror {
+                    inner: http,
+                    sink: capi_sink.as_mut(),
+                };
+                #[cfg(not(all(windows, feature = "capi")))]
+                let mut fetcher = http;
+
+                let summary = bav
+                    .run(
+                        &mut pe,
+                        certificates,
+                        &mut stapled,
+                        &mut reporter,
+                        &mut fetcher,
                     )
                     .await;
-                }
+                debug!(
+                    "Dynamic building stopped after {} pass(es): {:?}",
+                    summary.attempts, summary.stop
+                );
             }
-        }
-
-        if let Some(folder) = &args.end_entity_folder {
-            validate_cert_folder_retaining(
-                &pe,
-                &cps,
-                folder.as_str(),
-                &mut stats,
-                &validate_opts,
-                &mut fresh_uris,
-                threshold,
-                retain.then_some(&mut retained),
-                uri_reports.as_mut(),
+        } else {
+            bav.run(
+                &mut pe,
+                certificates,
+                &mut stapled,
+                &mut reporter,
+                &mut NoFetcher,
             )
             .await;
         }
-
-        // The pool, after the two singular arguments. Each entry says for itself whether it is a
-        // certificate or a folder of them, where `end_entity_file` and `end_entity_folder` are told
-        // apart by which argument carried them: a set of targets is assembled from both kinds at
-        // once, and sorting them into two arguments first is work the run can do instead.
-        for input in &args.ee_inputs {
-            if Path::new(input).is_dir() {
-                validate_cert_folder_retaining(
-                    &pe,
-                    &cps,
-                    input.as_str(),
-                    &mut stats,
-                    &validate_opts,
-                    &mut fresh_uris,
-                    threshold,
-                    retain.then_some(&mut retained),
-                    uri_reports.as_mut(),
-                )
-                .await;
-                continue;
-            }
-            stats.init_for_target(input);
-            let Some(stats_for_file) = stats.get_mut(input) else {
-                continue;
-            };
-            // validate when validating all or we don't have a definitive answer yet
-            if args.validate_all
-                || (stats_for_file.valid_paths_per_target == 0 && !stats_for_file.target_is_revoked)
-            {
-                let _ = validate_cert_file(
-                    &pe,
-                    &cps,
-                    input.as_str(),
-                    stats_for_file,
-                    &validate_opts,
-                    &mut fresh_uris,
-                    threshold,
-                    retain.then_some(&mut retained),
-                    uri_reports.as_mut(),
-                )
-                .await;
-            }
-        }
-
-        pe.clear_certificate_sources();
-
-        #[cfg(feature = "remote")]
-        if !args.dynamic_build {
-            break;
-        }
-
-        if !args.validate_all {
-            let mut all_definitive = true;
-            for k in stats.keys() {
-                let s = &stats[k];
-                // revocation is not supported at present, but revocation would be a definitive answer
-                if s.valid_paths_per_target == 0 && !s.target_is_revoked {
-                    // we did not find a path and target is not revoked, so validate_all should be in effect
-                    all_definitive = false;
-                }
-            }
-            if all_definitive {
-                break;
-            }
-        }
-
-        // Subtract two for target and TA
-        if pass >= (PS_MAX_PATH_LENGTH_CONSTRAINT - 2) {
-            break;
-        } else {
-            pass += 1;
-        }
-    } // end loop
+    }
 
     let finish = Instant::now();
     let duration = finish - start;
@@ -1755,7 +1562,7 @@ async fn generate_and_validate(
 
         // Say why the count is zero where the count is reported, not only in the structured report
         if let Some((_status, reason)) = &s.no_path_reason {
-            info!("\t * No certification path was found because of the target itself: {reason}");
+            info!("\t * No certification path was found because of an error processing the target: {reason}");
         }
         if 0 == s.paths_per_target {
             for hint in &s.no_paths_hints {
@@ -1860,9 +1667,12 @@ async fn generate_and_validate(
     }
     // The environment goes back with the paths when the caller asked to retain: the certificates
     // travel with a path but the CRLs behind a status do not, and those are recovered from the
-    // sources registered here. Certificate sources were cleared above once building finished, which
-    // an export does not need -- it names artifacts, it does not build further paths.
+    // sources registered here.
     if let Some(slot) = kept {
+        // The pool goes, though: an export reads only the CRL sources and the OID lookups, and the
+        // pool -- the merged CA stores plus whatever was fetched -- would otherwise live as long as
+        // the caller holds the run.
+        pe.clear_certificate_sources();
         *slot = Some(RetainedRun {
             environment: pe,
             // The run's settings as the run ended up using them. Taken here rather than where they

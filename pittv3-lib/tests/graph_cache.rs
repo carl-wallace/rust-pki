@@ -332,3 +332,47 @@ fn the_pools_are_part_of_the_key() {
         "the partial paths end at the anchors, so the anchor pool keys too"
     );
 }
+
+/// The fetcher keeps its own records in the download folder beside the certificates it fetched: the
+/// last-modified map, the blocklist, and the record of what each URI wrote. None of them is
+/// certificate material, so rewriting one must not move the key. The record of what each URI wrote
+/// once did: every run that fetched anything rewrote it, so the next run missed the cache whether
+/// or not the fetch had added a certificate. A certificate added to the folder still moves it.
+#[cfg(feature = "remote")]
+#[test]
+fn the_fetchers_records_are_not_part_of_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let ta = folder_with(&dir.path().join("ta"), &["TrustAnchorRootCertificate.crt"]);
+    let ca = folder_with(&dir.path().join("ca"), &["GoodCACert.crt"]);
+    let downloads = folder_with(&dir.path().join("downloads"), &["GoodsubCACert.crt"]);
+    let args = Pittv3Args {
+        download_folder: Some(downloads.clone()),
+        use_downloaded_cas: true,
+        ..args_for(dir.path(), Some(ta), Some(ca))
+    };
+    let key = graph_cache::fingerprint_for_args(&args).expect("a graph worth caching");
+
+    for name in [
+        FETCHED_ARTIFACTS_NAME.to_string(),
+        last_modified_map_file(""),
+        uri_blocklist_file(""),
+    ] {
+        fs::write(Path::new(&downloads).join(&name), b"{}").unwrap();
+        assert_eq!(
+            Some(key.clone()),
+            graph_cache::fingerprint_for_args(&args),
+            "{name} is the fetcher's record, not certificate material"
+        );
+    }
+
+    fs::copy(
+        example("BadSignedCACert.crt"),
+        Path::new(&downloads).join("BadSignedCACert.crt"),
+    )
+    .unwrap();
+    assert_ne!(
+        Some(key),
+        graph_cache::fingerprint_for_args(&args),
+        "a certificate added to the download folder is a different graph"
+    );
+}

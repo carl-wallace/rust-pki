@@ -25,7 +25,7 @@
 //!
 //! // add ta_source and cert_source to provide access to trust anchors and intermediate CA certificates
 //! pe.add_trust_anchor_source(Box::new(ta_source.clone()));
-//!  pe.add_certificate_source(Box::new(cert_source.clone()));
+//! pe.set_certificate_source(cert_source.clone());
 //! ```
 //!
 //! The aggregation of function pointers and trait objects allows for implementations of features to
@@ -52,7 +52,7 @@ use crate::source::ta_source::{
 use crate::PathValidationStatus::RevocationStatusNotDetermined;
 use crate::{
     environment::pki_environment_traits::*, path_settings::*, util::crypto::*, util::error::*,
-    util::pdv_utilities::oid_lookup, validate_path_rfc5280, CertificationPath,
+    util::pdv_utilities::oid_lookup, validate_path_rfc5280, CertSource, CertificationPath,
     CertificationPathResults, PDVCertificate, PDVTrustAnchorChoice, SubjectNameAndKey,
     TimeOfInterest,
 };
@@ -104,7 +104,12 @@ pub struct PkiEnvironment {
     /// set of trust anchor sources changes; see `add_trust_anchor_source`.
     poisoned_ta_skids: BTreeSet<String>,
 
-    /// List of trait objects that provide access to certificates
+    /// The certificate source set with `set_certificate_source`: the one dynamic building reads
+    /// and adds what it fetches to.
+    pub(crate) certificate_source: Option<CertSource>,
+
+    /// List of trait objects that provide access to certificates, added with
+    /// `add_certificate_source`.
     pub(crate) certificate_sources: Vec<Box<dyn CertificateSource + Send + Sync>>,
 
     /// List of trait objects that provide access to CRLs
@@ -148,6 +153,7 @@ impl Default for PkiEnvironment {
             validate_path_callbacks: vec![],
             trust_anchor_sources: vec![],
             poisoned_ta_skids: BTreeSet::new(),
+            certificate_source: None,
             certificate_sources: vec![],
             oid_lookups: vec![oid_lookup],
             crl_sources: vec![],
@@ -172,6 +178,7 @@ impl PkiEnvironment {
             validate_path_callbacks: vec![],
             trust_anchor_sources: vec![],
             poisoned_ta_skids: BTreeSet::new(),
+            certificate_source: None,
             certificate_sources: vec![],
             oid_lookups: vec![],
             crl_sources: vec![],
@@ -545,8 +552,7 @@ impl PkiEnvironment {
     /// into a single collection, as [`get_trust_anchors`](PkiEnvironment::get_trust_anchors) does
     /// for anchors. Sources that yield no certificates are skipped.
     pub fn get_certificates(&self) -> Vec<&PDVCertificate> {
-        self.certificate_sources
-            .iter()
+        self.all_certificate_sources()
             .filter_map(|src| src.get_certificates().ok())
             .flatten()
             .collect()
@@ -601,7 +607,7 @@ impl PkiEnvironment {
 
     /// Retrieves a set of certificates from certificate sources (i.e. intermediate CAs) matching a certain name
     pub fn get_cert_by_name(&'_ self, name: &Name) -> Vec<&PDVCertificate> {
-        self.certificate_sources.iter().fold(vec![], |mut acc, f| {
+        self.all_certificate_sources().fold(vec![], |mut acc, f| {
             if let Ok(mut r) = f.get_certificates_for_name(name) {
                 acc.append(&mut r);
             }
@@ -639,21 +645,77 @@ impl PkiEnvironment {
         Err(Error::NotFound)
     }
 
+    /// Sets the certificate source that dynamic building reads and adds what it fetches to, replacing
+    /// any set before, and returns the one replaced.
+    ///
+    /// Every certificate source, this one and those added with
+    /// [`add_certificate_source`](Self::add_certificate_source), is consulted when paths are built,
+    /// and each builds paths among its own certificates only: partial paths are found within a
+    /// source, so certificates that should be considered together belong in one. Combine stores and
+    /// folders of intermediates with [`CertSource::merge`] or [`CertSource::merge_cbor`], then run
+    /// [`CertSource::initialize`] and [`CertSource::find_all_partial_paths`] over the result.
+    ///
+    /// Dynamic building (`BuildAndValidate::run` with a fetcher that fetches, which needs `std`) adds
+    /// what it fetches to this source, so it needs this source set and no other: with sources also
+    /// added through `add_certificate_source`, it makes its first pass and then stops with
+    /// `DynamicBuildStop::MultipleCertificateSources` rather than fetch.
+    pub fn set_certificate_source(&mut self, c: CertSource) -> Option<CertSource> {
+        self.certificate_source.replace(c)
+    }
+
+    /// The certificate source set with [`set_certificate_source`](Self::set_certificate_source), if
+    /// one is set.
+    pub fn certificate_source(&self) -> Option<&CertSource> {
+        self.certificate_source.as_ref()
+    }
+
+    /// Removes the certificate source set with
+    /// [`set_certificate_source`](Self::set_certificate_source) and returns it, leaving none set.
+    /// Sources added with [`add_certificate_source`](Self::add_certificate_source) are untouched.
+    pub fn take_certificate_source(&mut self) -> Option<CertSource> {
+        self.certificate_source.take()
+    }
+
     /// add_certificate_source adds a [`CertificateSource`] object to the list.
+    ///
+    /// Each source builds paths among its own certificates; see
+    /// [`set_certificate_source`](Self::set_certificate_source), which dynamic building needs
+    /// instead.
     pub fn add_certificate_source(&mut self, c: Box<dyn CertificateSource + Send + Sync>) {
         self.certificate_sources.push(c);
     }
 
-    /// clear_certificate_sources clears the list of [`CertificateSource`] objects.
+    /// clear_certificate_sources clears the list of [`CertificateSource`] objects and the source set
+    /// with [`set_certificate_source`](Self::set_certificate_source).
     pub fn clear_certificate_sources(&mut self) {
         self.certificate_sources.clear();
+        self.certificate_source = None;
+    }
+
+    /// How many certificate sources are registered: the one set with
+    /// [`set_certificate_source`](Self::set_certificate_source), if any, plus those added with
+    /// [`add_certificate_source`](Self::add_certificate_source).
+    pub(crate) fn num_certificate_sources(&self) -> usize {
+        usize::from(self.certificate_source.is_some()) + self.certificate_sources.len()
+    }
+
+    /// Every certificate source: the one set, if any, then those added, in the order added.
+    fn all_certificate_sources(&self) -> impl Iterator<Item = &dyn CertificateSource> {
+        self.certificate_source
+            .iter()
+            .map(|s| s as &dyn CertificateSource)
+            .chain(
+                self.certificate_sources
+                    .iter()
+                    .map(|s| s.as_ref() as &dyn CertificateSource),
+            )
     }
 
     /// gives all the intermediate certificates, gathered from every certificate source, as
     /// [`get_cert_by_name`](Self::get_cert_by_name) does. `Err` only when no source answered.
     pub fn get_intermediates(&self) -> Result<Vec<&PDVCertificate>> {
         let mut found: Option<Vec<&PDVCertificate>> = None;
-        for f in &self.certificate_sources {
+        for f in self.all_certificate_sources() {
             if let Ok(mut r) = f.get_certificates() {
                 found.get_or_insert_with(Vec::new).append(&mut r);
             }
@@ -665,7 +727,7 @@ impl PkiEnvironment {
     /// source. `Err` only when no source answered.
     pub fn get_intermediates_by_skid(&self, skid: &[u8]) -> Result<Vec<&PDVCertificate>> {
         let mut found: Option<Vec<&PDVCertificate>> = None;
-        for f in &self.certificate_sources {
+        for f in self.all_certificate_sources() {
             if let Ok(mut r) = f.get_certificates_for_skid(skid) {
                 found.get_or_insert_with(Vec::new).append(&mut r);
             }
@@ -898,6 +960,11 @@ impl PkiEnvironment {
     /// certificates to the pool ask only for the paths those additions make possible. Zero returns every
     /// path. A path straight from a trust anchor to the target has no intermediates and is always
     /// returned.
+    ///
+    /// Every certificate source is asked, each building paths among its own certificates. A
+    /// threshold is a position in one source's certificates, so a non-zero `threshold` is meaningful
+    /// only when one source is registered. `Err` when no source answered: `Error::Unrecognized` when
+    /// none is registered.
     pub fn get_paths_for_target(
         &self,
         target: &PDVCertificate,
@@ -907,7 +974,7 @@ impl PkiEnvironment {
     ) -> Result<()> {
         let mut some_valid = false;
         let mut last_error = Error::Unrecognized;
-        for f in &self.certificate_sources {
+        for f in self.all_certificate_sources() {
             match f.get_paths_for_target(self, target, paths, threshold, time_of_interest) {
                 Ok(_) => some_valid = true,
                 Err(e) => {

@@ -67,9 +67,10 @@ pub fn cache_folder() -> String {
         .unwrap_or_default()
 }
 
-/// Whether `path` names one of the two files the fetching machinery keeps beside what it fetched.
+/// Whether `path` names one of the three files the fetching machinery keeps beside what it fetched:
+/// the last-modified map, the blocklist, and the record of what each URI wrote.
 ///
-/// Neither is certificate material, and the folder a run reads is often the folder it writes them
+/// None of them is certificate material, and the folder a run reads is often the folder it writes them
 /// to: `--download-folder` defaults to the CA folder, so a plain `--ca-folder` run that fetches
 /// anything rewrites them inside an input the key describes. Folding them in would move the key on
 /// every fetch, leaving the cache written on every run and read on none -- the same failure keeping
@@ -79,6 +80,11 @@ fn is_fetch_state_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
+    // Only fetching writes it, and fetching needs `remote`.
+    #[cfg(feature = "remote")]
+    if name == certval::FETCHED_ARTIFACTS_NAME {
+        return true;
+    }
     name == last_modified_map_file("") || name == uri_blocklist_file("")
 }
 
