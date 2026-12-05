@@ -700,7 +700,7 @@ impl PkiEnvironment {
     }
 
     /// Every certificate source: the one set, if any, then those added, in the order added.
-    fn all_certificate_sources(&self) -> impl Iterator<Item = &dyn CertificateSource> {
+    pub(crate) fn all_certificate_sources(&self) -> impl Iterator<Item = &dyn CertificateSource> {
         self.certificate_source
             .iter()
             .map(|s| s as &dyn CertificateSource)

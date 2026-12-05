@@ -261,7 +261,9 @@ impl BuildAndValidate {
                 // Whatever the fetch appended is parsed and searched even when the fetch then failed, so
                 // that the source left registered is always a consistent one: every buffer parsed and
                 // the partial paths covering all of them, which is what serializing it as a store needs.
-                let added = pool.len() - pool_before;
+                // CertificateFetcher is public and holds `&mut CertSource`, so a fetcher can replace
+                // or shrink the pool; that is counted as nothing added rather than underflowing.
+                let added = pool.len().saturating_sub(pool_before);
                 summary.certificates_added += added;
                 if 0 < added {
                     info!("Pass {pass} added {added} certificate(s) to the pool");

@@ -39,7 +39,6 @@ use x509_cert::{
 use crate::crl::CrlReasons::AllReasons;
 use crate::revocation::check_revocation::revocation_cache_expiry;
 use crate::revocation::subject_name_and_key::SubjectNameAndKey;
-use crate::CertificateSource;
 use crate::Error::CrlIncompatible;
 use crate::{
     compare_names, name_to_string, CertificateListHeader, CertificationPathResults,
@@ -1209,7 +1208,7 @@ impl PkiEnvironment {
             }
         }
         // A certificate source can hold end-entity certificates as well as CAs; only a CA issues CRLs.
-        if let Some(source) = &self.certificate_source {
+        for source in self.all_certificate_sources() {
             for cert in source.get_certificates().unwrap_or_default() {
                 let is_ca = match cert.get_extension(&ID_CE_BASIC_CONSTRAINTS) {
                     Ok(Some(PDVExtension::BasicConstraints(bc))) => bc.ca,

@@ -503,6 +503,43 @@ mod tests {
         assert_eq!(summary.certificates_added, fetches);
     }
 
+    #[tokio::test]
+    async fn a_fetcher_that_shrinks_the_pool_adds_nothing() {
+        // `CertificateFetcher` gets `&mut CertSource`, so a fetcher can replace the pool with a
+        // smaller one. That is counted as nothing added, ending the run, rather than underflowing.
+        struct EmptiesThePool;
+        impl CertificateFetcher for EmptiesThePool {
+            async fn fetch(
+                &mut self,
+                _pe: &PkiEnvironment,
+                _uris: &[String],
+                cert_source: &mut CertSource,
+            ) -> Result<()> {
+                *cert_source = CertSource::new();
+                Ok(())
+            }
+        }
+
+        // Under `Exhausted` the target stays unsettled after the first pass, so its caIssuers URI
+        // is fetched.
+        let cps = settings();
+        let mut pe = environment_with(pool_of(&environment(), &cps, CA));
+
+        let summary = BuildAndValidate::new(cps, StopAt::Exhausted)
+            .run(
+                &mut pe,
+                &[target()],
+                &mut NoStapler,
+                &mut NoObserver,
+                &mut EmptiesThePool,
+            )
+            .await;
+
+        assert_eq!(summary.certificates_added, 0);
+        assert_eq!(summary.stop, DynamicBuildStop::NothingAdded);
+        assert_eq!(summary.attempts, 1);
+    }
+
     #[test]
     fn first_valid_settles_on_a_valid_path() {
         let cps = settings();
