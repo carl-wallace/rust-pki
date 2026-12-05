@@ -5,6 +5,7 @@
 extern crate alloc;
 
 use crate::der_or_pem::looks_like_cbor_store;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 #[cfg(all(windows, feature = "capi"))]
 use core::str::FromStr;
@@ -35,9 +36,6 @@ use crate::{
     stats::{PVStats, PathValidationStats, PathValidationStatsGroup},
     time::time_of_interest_from_secs,
 };
-
-#[cfg(feature = "revocation")]
-use certval::check_revocation;
 
 /// Decodes a CBOR certificate store into the certificates it carries, as `(name, DER)` pairs.
 ///
@@ -71,12 +69,15 @@ pub fn cbor_store_to_ders(cbor: &[u8]) -> core::result::Result<Vec<(String, Vec<
 #[cfg(feature = "std")]
 pub fn cbor_ta_store_anchors(path: &str) -> Option<Vec<CertFile>> {
     let bytes = get_file_as_byte_vec_pem(Path::new(path)).ok()?;
+    // Sniffed before decoding, so a DER or PEM file that yielded no certificates (a self-signed
+    // root, say) is not handed to the CBOR decoder only to be reported as a damaged store.
+    if !looks_like_cbor_store(&bytes) {
+        return None;
+    }
     match TaSource::new_from_cbor(&bytes) {
         Ok(from_cbor) => Some(from_cbor.get_tas()),
         Err(e) => {
-            if looks_like_cbor_store(&bytes) {
-                error!("{path} looks like a CBOR trust anchor store but failed to decode: {e:?}");
-            }
+            error!("{path} looks like a CBOR trust anchor store but failed to decode: {e:?}");
             None
         }
     }
@@ -102,12 +103,15 @@ pub fn cbor_cert_store_certs(path: &str) -> Option<Vec<CertFile>> {
 #[cfg(feature = "std")]
 pub fn cbor_cert_store(path: &str) -> Option<CertSource> {
     let bytes = get_file_as_byte_vec_pem(Path::new(path)).ok()?;
+    // Sniffed before decoding, as for trust anchor stores: certval logs its own decode failure, so
+    // a file that is not a store must not reach the decoder at all.
+    if !looks_like_cbor_store(&bytes) {
+        return None;
+    }
     match CertSource::new_from_cbor(&bytes) {
         Ok(store) => Some(store),
         Err(e) => {
-            if looks_like_cbor_store(&bytes) {
-                error!("{path} looks like a CBOR certificate store but failed to decode: {e:?}");
-            }
+            error!("{path} looks like a CBOR certificate store but failed to decode: {e:?}");
             None
         }
     }
@@ -166,7 +170,9 @@ pub fn load_ca_inputs<'a>(
             error!("Failed to read certificates from {path}: {e:?}");
         }
 
-        let from_cbor_store = cert_source.len() == before && Path::new(path).is_file();
+        // A file that yielded no certificates may be a CBOR store; whether it was one is known
+        // only once one has been read from it (`held`, below).
+        let might_be_cbor_store = cert_source.len() == before && Path::new(path).is_file();
         // How many certificates this store holds. `push` skips one the source already has, so
         // the number logged below is how many an earlier input had not already supplied, and a
         // store can hold hundreds and supply none.
@@ -177,7 +183,7 @@ pub fn load_ca_inputs<'a>(
         // which is how a sound merge of fourteen stores came to report the same six paths for
         // all of them.
         let mut paths_adopted_here = false;
-        if from_cbor_store {
+        if might_be_cbor_store {
             if 0 == before {
                 if let Some(store) = cbor_cert_store(path) {
                     held = Some(store.len());
@@ -219,6 +225,8 @@ pub fn load_ca_inputs<'a>(
         let from_installroot = false;
 
         let contributed = cert_source.len() - before;
+        // Said of the input only when a store was actually read from it.
+        let from_cbor_store = held.is_some();
         if from_installroot {
             info!(
                 "Added {contributed} CA certificate(s) from the InstallRoot stream at {path}, \
@@ -769,7 +777,7 @@ pub fn load_revocation_inputs<'a>(paths: impl IntoIterator<Item = &'a str>) -> R
                 out.crls.push(bytes);
                 continue;
             }
-            match crate::ocsp_match::cert_ids_from_response(bytes.as_slice()) {
+            match cert_ids_from_response(bytes.as_slice()) {
                 Ok(_) => out.ocsp_responses.push(bytes),
                 // The OCSP reader's message is the more specific of the two -- it distinguishes
                 // "not an OCSP response" from a response that reports an error status or answers
@@ -801,219 +809,181 @@ impl RevocationInputs {
     }
 }
 
-/// `staple_ocsp_responses` staples caller-provided DER-encoded OCSP responses into a candidate
-/// certification path, filing each response against the positions whose certificate it answers
-/// about. Positions that already carry a response are left alone.
-///
-/// The response says what it is about, so the caller does not have to: an OCSP `CertID` names the
-/// certificate and its issuer, and [`ocsp_match`](crate::ocsp_match) builds the request certval
-/// would have sent for each position and compares. One response can therefore answer for more than
-/// one position, and a response that answers for none is stapled nowhere — the path is validated as
-/// though it had not been supplied, which is what the caller would want: the response is about some
-/// other certificate.
-#[cfg(all(feature = "std", feature = "revocation"))]
-fn staple_ocsp_responses(path: &mut CertificationPath, responses: &[Vec<u8>]) {
-    use crate::ocsp_match::{answers_about, cert_ids_from_response};
-
-    if responses.is_empty() {
-        return;
-    }
-
-    let mut parsed = vec![];
-    for bytes in responses {
-        match cert_ids_from_response(bytes.as_slice()) {
-            Ok(ids) => parsed.push((ids, bytes)),
-            Err(why) => error!("Failed to read a provided OCSP response for stapling: {why}"),
-        }
-    }
-
-    let num_certs = path.intermediates.len() + 1;
-    let mut staples: Vec<(usize, Vec<u8>)> = vec![];
-    for pos in 0..num_certs {
-        if path
-            .ocsp_responses
-            .get(pos)
-            .map(|r| r.is_some())
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        // Position 0 is issued by the trust anchor; every other position by the one before it.
-        let cert = if pos < path.intermediates.len() {
-            &path.intermediates[pos]
-        } else {
-            &path.target
-        };
-        let issuer: &dyn SubjectNameAndKey = if 0 == pos {
-            path.trust_anchor.decoded()
-        } else {
-            path.intermediates[pos - 1].as_ref()
-        };
-        for (ids, bytes) in &parsed {
-            if answers_about(ids, cert, issuer) {
-                staples.push((pos, (*bytes).clone()));
-                break;
-            }
-        }
-    }
-    for (pos, bytes) in staples {
-        path.ocsp_responses[pos] = Some(bytes);
-    }
-}
-
-/// `staple_crls` staples caller-provided DER-encoded CRLs into a candidate certification path by
-/// matching each CRL's issuer name to the issuer name of each certificate in the path. Positions
-/// that already have a stapled CRL are left alone, as are CRLs that fail to parse (with a log
-/// message). Stapled CRLs are consumed during revocation status determination.
+/// Reads the certificate in `cert_filename` as a target, recording in `stats` why when it cannot be
+/// read or parsed: such a file never becomes a target, so nothing downstream sees it again, and
+/// without the reason it would reach the report as an unexplained absence of paths.
 #[cfg(feature = "std")]
-fn staple_crls(path: &mut CertificationPath, crls: &[Vec<u8>]) {
-    use x509_cert::certificate::Raw;
-    use x509_cert::crl::CertificateList;
-
-    if crls.is_empty() {
-        return;
-    }
-
-    let mut parsed = vec![];
-    for crl_bytes in crls {
-        match CertificateList::<Raw>::from_der(crl_bytes.as_slice()) {
-            Ok(crl) => parsed.push((crl, crl_bytes)),
-            Err(e) => {
-                error!("Failed to parse a provided CRL for stapling with {e}");
-            }
-        }
-    }
-
-    let num_certs = path.intermediates.len() + 1;
-    let mut staples: Vec<(usize, Vec<u8>)> = vec![];
-    for pos in 0..num_certs {
-        if path.crls.get(pos).map(|c| c.is_some()).unwrap_or(true) {
-            continue;
-        }
-        let issuer = if pos < path.intermediates.len() {
-            path.intermediates[pos].decoded().tbs_certificate().issuer()
-        } else {
-            path.target.decoded().tbs_certificate().issuer()
-        };
-        for (crl, crl_bytes) in &parsed {
-            if compare_names(&crl.tbs_cert_list.issuer, issuer) {
-                staples.push((pos, (*crl_bytes).clone()));
-                break;
-            }
-        }
-    }
-    for (pos, crl_bytes) in staples {
-        path.crls[pos] = Some(crl_bytes);
-    }
-}
-
-/// `validate_cert_file` attempts to validate the certificate read from the file indicated by
-/// `cert_filename` using the resources available via the
-/// [`PkiEnvironment`](certval::PkiEnvironment) parameter and the settings
-/// available via [`CertificationPathSettings`](certval::CertificationPathSettings)
-/// parameter.
-///
-/// This is a thin file-reading wrapper around [`validate_cert_bytes`]. `opts` is taken already
-/// built rather than derived from [`Pittv3Args`] here, because it now carries the revocation
-/// artifacts a run was handed and reading those per target would read the same files once for every
-/// certificate validated.
-#[cfg(feature = "std")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn validate_cert_file(
-    pe: &PkiEnvironment,
-    cps: &CertificationPathSettings,
-    cert_filename: &str,
-    stats: &mut PathValidationStats,
-    opts: &ValidateOpts,
-    fresh_uris: &mut Vec<String>,
-    threshold: usize,
-    retain: Option<&mut Vec<RetainedPath>>,
-    uri_reports: Option<&mut UriCheckReports>,
-) -> Result<()> {
-    // A file the walk admitted and the reader cannot deliver never becomes a target, so record why
-    // here: nothing downstream sees this file again, and without it the entry reaches the report as
-    // an unexplained absence of paths.
-    let target_bytes = match get_file_as_byte_vec_pem(Path::new(&cert_filename)) {
-        Ok(bytes) => bytes,
+fn read_target(cert_filename: &str, stats: &mut PathValidationStats) -> Option<PDVCertificate> {
+    match get_file_as_byte_vec_pem(Path::new(&cert_filename)) {
+        Ok(bytes) => parse_target(cert_filename, &bytes, stats),
         Err(e) => {
             stats.no_path_reason = Some((TargetStatus::ParseError, format!("{e:?}")));
-            return Err(e);
+            None
         }
-    };
-    validate_cert_bytes_retaining(
-        pe,
-        cps,
-        cert_filename,
-        target_bytes.as_slice(),
-        stats,
-        opts,
-        fresh_uris,
-        threshold,
-        retain,
-        uri_reports,
-    )
-    .await
+    }
 }
 
-/// Identifies a certification path by its certificates: the trust anchor, then the intermediates in
-/// order, then the target, hashed together.
+/// Parses `target_bytes` as the target named `name`, recording the target in `stats` when it parses
+/// and why not when it does not.
 ///
-/// Order is part of the identity, so the same certificates arranged into a different chain hash
-/// differently, and the anchor is included so that two routes over identical intermediates from
-/// different anchors stay distinct.
+/// An input reaches here because something claimed it was a certificate -- the walk admits a file
+/// by its extension, and a caller naming bytes directly is making the same claim. When it is not
+/// one, that is the whole of what happened to it: no path was sought, so no store and no setting
+/// is implicated, and saying "no paths found" pointed users at trust material over a file that
+/// was never a certificate.
 #[cfg(feature = "std")]
-fn chain_fingerprint(path: &CertificationPath) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(path.trust_anchor.as_bytes());
-    for ca in path.intermediates.iter() {
-        hasher.update(ca.as_bytes());
+fn parse_target(
+    name: &str,
+    target_bytes: &[u8],
+    stats: &mut PathValidationStats,
+) -> Option<PDVCertificate> {
+    match parse_cert(target_bytes, name) {
+        Ok(target_cert) => {
+            info!("Start building and validating path(s) for {name}");
+            stats.files_processed += 1;
+            if stats.target_summary.is_none() {
+                stats.target_summary = Some(CertSummary::from_cert(&target_cert));
+            }
+            Some(target_cert)
+        }
+        Err(e) => {
+            error!("Failed to parse a certificate from {name}: {e:?}");
+            stats.no_path_reason = Some((TargetStatus::ParseError, format!("{e:?}")));
+            None
+        }
     }
-    hasher.update(path.target.as_bytes());
-    hasher.finalize().to_vec()
+}
+
+/// The targets a run will validate, read once, before any path is built, each under the name its
+/// [`PathValidationStats`] entry is keyed by.
+///
+/// Reading them up front, rather than on every pass of the dynamic building loop, is what keeps a
+/// target from being read and parsed again for each pass, and what lets a file reached by more than
+/// one input -- named on its own and inside a folder that is also named -- be validated once.
+#[cfg(feature = "std")]
+#[derive(Default)]
+pub struct TargetSet {
+    names: Vec<String>,
+    certificates: Vec<PDVCertificate>,
+    seen: BTreeSet<String>,
+}
+
+#[cfg(feature = "std")]
+impl TargetSet {
+    /// An empty set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The names of the targets read so far, in the order they were read: a run's target `i` is
+    /// `names()[i]`.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// The targets read so far, in the order they were read, as a run takes them.
+    pub fn certificates(&self) -> &[PDVCertificate] {
+        &self.certificates
+    }
+
+    /// Adds the certificate in the file `cert_filename`. A file that cannot be read or parsed is
+    /// recorded in `stats` instead, as is every target added.
+    pub fn add_file(&mut self, cert_filename: &str, stats: &mut PathValidationStatsGroup) {
+        if !self.seen.insert(cert_filename.to_string()) {
+            return;
+        }
+        stats.init_for_target(cert_filename);
+        let Some(stats_for_file) = stats.get_mut(cert_filename) else {
+            return;
+        };
+        if let Some(cert) = read_target(cert_filename, stats_for_file) {
+            self.names.push(cert_filename.to_string());
+            self.certificates.push(cert);
+        }
+    }
+
+    /// Adds the certificate in `target_bytes` under `name`, for a caller holding the bytes rather
+    /// than a file. Bytes that do not parse are recorded in `stats` instead, as is every target
+    /// added.
+    pub fn add_bytes(
+        &mut self,
+        name: &str,
+        target_bytes: &[u8],
+        stats: &mut PathValidationStatsGroup,
+    ) {
+        if !self.seen.insert(name.to_string()) {
+            return;
+        }
+        stats.init_for_target(name);
+        let Some(stats_for_target) = stats.get_mut(name) else {
+            return;
+        };
+        if let Some(cert) = parse_target(name, target_bytes, stats_for_target) {
+            self.names.push(name.to_string());
+            self.certificates.push(cert);
+        }
+    }
+
+    /// Adds every .der, .crt or .cer file in `certs_folder` and below, as
+    /// [`add_file`](Self::add_file) does.
+    pub fn add_folder(&mut self, certs_folder: &str, stats: &mut PathValidationStatsGroup) {
+        for entry in WalkDir::new(certs_folder) {
+            match entry {
+                Ok(e) => {
+                    let path = e.path();
+                    // `WalkDir` descends on its own, so every file in every subfolder arrives here
+                    // and a directory entry is the traversal passing through. Walking it again
+                    // reached a file once per route to it -- a certificate four levels down was
+                    // validated eight times, measured, and its no-paths diagnosis written eight
+                    // times with it.
+                    if e.file_type().is_dir() {
+                        continue;
+                    }
+                    let Some(filename) = path.to_str() else {
+                        continue;
+                    };
+                    let admitted = path
+                        .extension()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|ext| SINGLE_CERT_EXTENSIONS.contains(&ext));
+                    if admitted {
+                        self.add_file(filename, stats);
+                    } else {
+                        info!("Skipping {filename}");
+                    }
+                }
+                _ => {
+                    error!("Failed to unwrap entry in {certs_folder}");
+                }
+            }
+        }
+    }
 }
 
 /// `validate_cert_bytes` attempts to validate the certificate parsed from `target_bytes` using the
-/// resources available via the [`PkiEnvironment`]
-/// parameter and the settings available via
+/// resources available via the [`PkiEnvironment`] parameter and the settings available via
 /// [`CertificationPathSettings`] parameter.
 ///
-/// Where dynamic path building is used, path validation is governed by the `threshold` parameter,
-/// i.e., only paths with at least one certificate at an index above the threshold will be validated.
-/// The `opts` parameter contributes `results_folder`, `validate_all`, `error_folder` and `dynamic_build`.
-/// Each path that is processed will be saved to the `results_folder`, if present in `opts`.
-/// If `validate_all` is specified, validation will be attempted for all paths that were found by the builder.
-/// If `error_folder` is specified, paths that fail validation will be logged there (in addition to the results_folder).
-/// If `dynamic_build` is set, then URIs from the AIA and SIA extension of any trust anchor or
-/// intermediate CA cert will be added to `fresh_uris`, if not already present. The caller may use these
-/// URIs to fetch additional artifacts that may be used to build and validate additional certification paths.
-/// The `stats` parameter is used to aggregate basic path processing statistics along with a
-/// structured [`PathReport`] for each path processed.
+/// The `opts` parameter contributes `results_folder`, `validate_all`, `error_folder` and the
+/// revocation artifacts to staple. Each path that is processed will be saved to the
+/// `results_folder`, if present in `opts`. If `validate_all` is specified, validation will be
+/// attempted for all paths that were found by the builder. If `error_folder` is specified, paths that
+/// fail validation will be logged there (in addition to the results_folder). The `stats` parameter
+/// is used to aggregate basic path processing statistics along with a structured [`PathReport`] for
+/// each path processed.
+///
+/// One pass against the sources registered on `pe`, with nothing fetched. Each call is a run of its
+/// own: a path is validated at most once within it, and a second call validates the target afresh.
 #[cfg(feature = "std")]
-#[allow(clippy::too_many_arguments)]
 pub async fn validate_cert_bytes(
-    pe: &PkiEnvironment,
+    pe: &mut PkiEnvironment,
     cps: &CertificationPathSettings,
     name: &str,
     target_bytes: &[u8],
     stats: &mut PathValidationStats,
     opts: &ValidateOpts,
-    fresh_uris: &mut Vec<String>,
-    threshold: usize,
 ) -> Result<()> {
-    validate_cert_bytes_retaining(
-        pe,
-        cps,
-        name,
-        target_bytes,
-        stats,
-        opts,
-        fresh_uris,
-        threshold,
-        None,
-        None,
-    )
-    .await
+    validate_cert_bytes_retaining(pe, cps, name, target_bytes, stats, opts, None, None).await
 }
 
 /// Checks the URIs of every certificate on `path` that has not been checked already this run, and
@@ -1076,6 +1046,234 @@ async fn check_path_uris(
     }
 }
 
+/// pittv3's observer for a certval [`BuildAndValidate`] run: everything pittv3 records about the
+/// paths certval builds and validates. It only reads what the run hands it.
+///
+/// For each path: the URI checks behind `remote`, the results folder, the error folder, the counters
+/// and [`PathReport`]s in `stats`, and the retained copy for a later export. For each target without
+/// a path: the no-paths diagnosis, or the reason building rejected it.
+pub(crate) struct PathReporter<'r> {
+    names: &'r [String],
+    certificates: &'r [PDVCertificate],
+    stats: &'r mut PathValidationStatsGroup,
+    opts: &'r ValidateOpts,
+    time_of_interest: TimeOfInterest,
+    retain: Option<&'r mut Vec<RetainedPath>>,
+    uri_reports: Option<&'r mut UriCheckReports>,
+}
+
+impl<'r> PathReporter<'r> {
+    /// A reporter recording into a run's `stats`, keyed by target name, for a run over `targets`.
+    pub(crate) fn new(
+        targets: &'r TargetSet,
+        stats: &'r mut PathValidationStatsGroup,
+        opts: &'r ValidateOpts,
+        cps: &CertificationPathSettings,
+        retain: Option<&'r mut Vec<RetainedPath>>,
+        uri_reports: Option<&'r mut UriCheckReports>,
+    ) -> Self {
+        PathReporter {
+            names: targets.names(),
+            certificates: targets.certificates(),
+            stats,
+            opts,
+            time_of_interest: cps.get_time_of_interest(),
+            retain,
+            uri_reports,
+        }
+    }
+
+    /// Records one validated path: the URI checks, the results and error folders, `stats`, and the
+    /// retained copy.
+    async fn report_path(&mut self, pe: &PkiEnvironment, record: &PathRecord<'_>) {
+        let names = self.names;
+        let cert_filename = names[record.target].as_str();
+        let path = record.path;
+        info!(
+            "Validated {} certificate path for {}",
+            (path.intermediates.len() + 2),
+            path.target.decoded().tbs_certificate().subject()
+        );
+        let duration_ms = record
+            .duration
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or_default();
+
+        // Before the manifest is written, because the manifest is where the results go.
+        // Certificates already checked under an earlier path cost nothing here. Outside the timed
+        // `duration`, which measures validating the path.
+        #[cfg(feature = "remote")]
+        if self.opts.check_uris {
+            if let Some(reports) = self.uri_reports.as_deref_mut() {
+                check_path_uris(pe, record.cps, path, reports).await;
+            }
+        }
+
+        log_path(
+            pe,
+            &self.opts.results_folder,
+            path,
+            record.index,
+            &PathLogDetails {
+                cpr: Some(record.results),
+                cps: Some(record.cps),
+                duration_ms: Some(duration_ms),
+                uri_reports: self.uri_reports.as_deref(),
+            },
+        );
+        // Kept for a later export, with the settings this path was actually judged under rather
+        // than the run's -- `record.cps` carries the RFC 5937 trust anchor constraints folded in,
+        // and a manifest reporting the run's settings would name inputs the path was not validated
+        // against. Paths that failed are kept too: a failure is the case someone most wants the
+        // material for.
+        if let Some(retained) = self.retain.as_deref_mut() {
+            retained.push(RetainedPath {
+                target_name: cert_filename.to_string(),
+                path: path.clone(),
+                cps: record.cps.clone(),
+                cpr: record.results.clone(),
+                duration_ms,
+            });
+        }
+
+        let error_folder = &self.opts.error_folder;
+        let Some(stats) = self.stats.get_mut(cert_filename) else {
+            return;
+        };
+        stats.path_reports.push(PathReport::from_path_results(
+            path,
+            record.results,
+            record.outcome.as_ref().err(),
+            duration_ms,
+        ));
+        stats.results.push(record.results.clone());
+        match record.outcome {
+            Ok(_) => {
+                stats.valid_paths_per_target += 1;
+                info!("Successfully validated {cert_filename}");
+            }
+            Err(e) => {
+                stats.invalid_paths_per_target += 1;
+                log_path(
+                    pe,
+                    error_folder,
+                    path,
+                    record.index,
+                    &PathLogDetails::default(),
+                );
+                info!("Failed to validate {cert_filename} with {e:?}");
+                if *e == Error::PathValidation(PathValidationStatus::CertificateRevokedEndEntity) {
+                    stats.target_is_revoked = true;
+                }
+            }
+        }
+    }
+}
+
+impl BuildObserver for PathReporter<'_> {
+    async fn path(&mut self, pe: &PkiEnvironment, record: &PathRecord<'_>) {
+        self.report_path(pe, record).await
+    }
+
+    fn paths_found(&mut self, target: usize, found: usize, repeats: usize, validated: usize) {
+        let name = &self.names[target];
+        let Some(stats) = self.stats.get_mut(name) else {
+            return;
+        };
+        // A path was found, so a diagnosis from an earlier pass of the dynamic-building loop is
+        // stale.
+        stats.no_paths_hints.clear();
+        // Logged whenever a repeat is skipped, so a pass whose paths are all repeats -- which
+        // validates nothing -- says why a target that reported a full validation block earlier
+        // reported none now.
+        if 0 < repeats {
+            info!("Suppressed {repeats} certification path(s) already reported for {name}");
+        }
+        // Paths found, not paths validated: a path the builder offered and validation never
+        // reached -- it stops at the first success unless validate_all is set -- WAS found, and
+        // leaving it out would collapse "Paths found" into "Valid paths found" and hide that a
+        // second candidate existed.
+        stats.paths_per_target += found - repeats;
+        info!(
+            "Validated {validated} of {} new certification path(s) for {name}",
+            found - repeats
+        );
+    }
+
+    fn no_paths(&mut self, pe: &PkiEnvironment, target: usize, error: Option<&Error>) {
+        match error {
+            Some(e) => error!("Failed to find certification paths for target with error {e:?}"),
+            None => info!("Failed to find any certification paths for target"),
+        }
+        // Diagnosed here rather than where the report is assembled: this is where the environment
+        // still holds the trust material. The dynamic building loop tries again after each fetch,
+        // so the last pass leaves the diagnosis that reflects everything that was retrieved.
+        let hints = NoPathsContext::collect(
+            pe,
+            &self.certificates[target],
+            self.time_of_interest,
+            dynamic_build_state(self.opts),
+        )
+        .hints();
+        let name = &self.names[target];
+        if let Some(stats) = self.stats.get_mut(name) {
+            stats.no_paths_hints = hints;
+        }
+    }
+
+    // A check rejected the target itself while the path was being built (e.g. it is not valid at
+    // the time of interest) -- a rejection of the certificate, not an absence of candidate issuers.
+    // What it contributes is the reason, which belongs on the target. Reporting it as the neutral
+    // "no paths found" instead reads like a store or configuration problem when nothing about
+    // either is wrong.
+    fn rejected(&mut self, target: usize, error: &Error) {
+        let name = &self.names[target];
+        error!("Failed to find certification paths for target with error {error:?}");
+        let reason = match error {
+            Error::PathValidation(pvs) => format!("{pvs:?}"),
+            other => format!("{other:?}"),
+        };
+        error!("{name}: certificate rejected during path building - {reason}");
+        if let Some(stats) = self.stats.get_mut(name) {
+            stats.no_path_reason = Some((TargetStatus::Invalid, reason));
+        }
+    }
+}
+
+/// How a run under `opts` decides a target is settled: under `validate_all` nothing a path concludes
+/// settles it, otherwise the first valid path or revoked end entity does. The rule is certval's.
+pub(crate) fn stop_at(opts: &ValidateOpts) -> StopAt {
+    match opts.validate_all {
+        true => StopAt::Exhausted,
+        false => StopAt::FirstValid,
+    }
+}
+
+/// One pass over `targets` against the certificate sources registered on `pe`, reported into
+/// `stats`.
+async fn validate_registered(
+    pe: &mut PkiEnvironment,
+    cps: &CertificationPathSettings,
+    targets: &TargetSet,
+    stats: &mut PathValidationStatsGroup,
+    opts: &ValidateOpts,
+    retain: Option<&mut Vec<RetainedPath>>,
+    uri_reports: Option<&mut UriCheckReports>,
+) {
+    let mut stapled =
+        StapledRevocationData::new(&opts.crls, &opts.ocsp_responses, cps.get_time_of_interest());
+    let mut reporter = PathReporter::new(targets, stats, opts, cps, retain, uri_reports);
+    BuildAndValidate::new(cps.clone(), stop_at(opts))
+        .run(
+            pe,
+            targets.certificates(),
+            &mut stapled,
+            &mut reporter,
+            &mut NoFetcher,
+        )
+        .await;
+}
+
 /// As [`validate_cert_bytes`], additionally pushing each validated path onto `retain` when one is
 /// given, so a caller can export the artifacts behind a result without validating a second time.
 ///
@@ -1087,298 +1285,33 @@ async fn check_path_uris(
 /// run, and this exists for the person who only wants the material once they have seen the outcome.
 /// A caller that means to export keeps the [`PkiEnvironment`] alive too — see
 /// [`crate::retained::RetainedPath`] for why the CRLs are not held here.
+///
+/// Returns an error when `target_bytes` is not a certificate, when building rejected it, or when
+/// no path was found for it.
 #[allow(clippy::too_many_arguments)]
-// `uri_reports` is only mutated where the URI checks run, which is behind `remote`; without that
-// feature it is read and passed on but never written, and `unused_mut` is right to say so. The
-// parameter cannot lose its `mut` outright, so the lint is silenced for the shape that does not
-// need it -- the shape CI builds and `--all-features` never sees.
-#[cfg_attr(not(feature = "remote"), allow(unused_mut))]
 pub async fn validate_cert_bytes_retaining(
-    pe: &PkiEnvironment,
+    pe: &mut PkiEnvironment,
     cps: &CertificationPathSettings,
     name: &str,
     target_bytes: &[u8],
     stats: &mut PathValidationStats,
     opts: &ValidateOpts,
-    fresh_uris: &mut Vec<String>,
-    threshold: usize,
-    mut retain: Option<&mut Vec<RetainedPath>>,
-    mut uri_reports: Option<&mut UriCheckReports>,
+    retain: Option<&mut Vec<RetainedPath>>,
+    uri_reports: Option<&mut UriCheckReports>,
 ) -> Result<()> {
-    let time_of_interest = cps.get_time_of_interest();
-    let cert_filename = name;
-
-    // An input reaches here because something claimed it was a certificate -- the walk admits a file
-    // by its extension, and a caller naming bytes directly is making the same claim. When it is not
-    // one, that is the whole of what happened to it: no path was sought, so no store and no setting
-    // is implicated, and saying "no paths found" pointed users at trust material over a file that
-    // was never a certificate.
-    let target_cert = match parse_cert(target_bytes, cert_filename) {
-        Ok(target_cert) => target_cert,
-        Err(e) => {
-            error!("Failed to parse a certificate from {cert_filename}: {e:?}");
-            stats.no_path_reason = Some((TargetStatus::ParseError, format!("{e:?}")));
-            return Err(e);
-        }
-    };
-    info!("Start building and validating path(s) for {cert_filename}");
-
-    let start2 = Instant::now();
-    stats.files_processed += 1;
-    if stats.target_summary.is_none() {
-        stats.target_summary = Some(CertSummary::from_cert(&target_cert));
+    let found_before = stats.paths_per_target;
+    // The run records into a group keyed by target name; this target's statistics go in under its
+    // name and come back out afterwards.
+    let mut group = PathValidationStatsGroup::from([(name.to_string(), core::mem::take(stats))]);
+    let mut targets = TargetSet::new();
+    targets.add_bytes(name, target_bytes, &mut group);
+    let parsed = !targets.certificates().is_empty();
+    if parsed {
+        validate_registered(pe, cps, &targets, &mut group, opts, retain, uri_reports).await;
     }
-
-    // Diagnose a zero-path outcome here rather than where the report is assembled: this is where
-    // the environment still holds the trust material, and where the target is parsed. Chasing is
-    // reported as available-but-off from `opts` because this entry point performs no fetching
-    // itself; the CLI's dynamic-building loop calls back in after each fetch, so the last pass
-    // leaves the diagnosis that reflects everything that was retrieved.
-    let diagnose = |pe: &PkiEnvironment| {
-        NoPathsContext::collect(
-            pe,
-            &target_cert,
-            time_of_interest,
-            dynamic_build_state(opts),
-        )
-        .hints()
-    };
-
-    let mut paths: Vec<CertificationPath> = vec![];
-    let r = pe.get_paths_for_target(&target_cert, &mut paths, threshold, time_of_interest);
-    if let Err(e) = r {
-        error!("Failed to find certification paths for target with error {e:?}");
-        // A PathValidation error means a check rejected the target itself while the path was being
-        // built (e.g. it is not valid at the time of interest) -- a rejection of the certificate,
-        // not an absence of candidate issuers. No path exists either way, so this contributes no
-        // paths; what it contributes is the reason, which belongs on the target. Reporting it as
-        // the neutral "no paths found" instead reads like a store or configuration problem when
-        // nothing about either is wrong. Every other error keeps the no-paths-found outcome.
-        if let Error::PathValidation(pvs) = &e {
-            let reason = format!("{pvs:?}");
-            error!("{cert_filename}: certificate rejected during path building - {reason}");
-            stats.no_path_reason = Some((TargetStatus::Invalid, reason));
-            return Err(e);
-        }
-        stats.no_paths_hints = diagnose(pe);
+    *stats = group.remove(name).unwrap_or_default();
+    if !parsed || stats.no_path_reason.is_some() || found_before == stats.paths_per_target {
         return Err(Error::Unrecognized);
-    }
-
-    if paths.is_empty() {
-        collect_uris_from_aia_and_sia(&target_cert, fresh_uris);
-        info!("Failed to find any certification paths for target",);
-        stats.no_paths_hints = diagnose(pe);
-        return Err(Error::Unrecognized);
-    }
-
-    // A path was found, so any diagnosis from an earlier pass of the dynamic-building loop is stale
-    stats.no_paths_hints.clear();
-
-    // `reported` indexes the result folders, so it advances only for paths actually written.
-    // `suppressed` is subtracted from the total below. The two are deliberately different: a path
-    // the deduplication drops was never a new path and must not be counted, while a path the builder
-    // found and the loop never reached -- validation stops at the first success unless validate_all
-    // is set -- WAS found, and subtracting it would collapse "Paths found" into "Valid paths found"
-    // and hide that a second candidate existed.
-    let mut reported = 0usize;
-    let mut suppressed = 0usize;
-
-    // Every path the builder returned is recorded here, before any of them is validated, rather
-    // than as each one is reached.
-    //
-    // The dynamic-building loop calls back in once per pass and the builder can offer a path an
-    // earlier pass already returned; having recorded it is what lets the repeat be skipped, which
-    // is worth doing before validating rather than after, since a repeat costs a signature check
-    // and a revocation round trip. Recording a path where it is validated misses every path the
-    // loop never reaches -- it stops at the first success unless validate_all is set, and always at
-    // a revoked end entity -- so those went unrecorded, were offered again on the next pass,
-    // suppressed nothing, and were counted a second time. Over eight revoked targets one run
-    // counted twenty paths twice that way, which is what made it report more paths found than the
-    // same material yielded in the browser, whose totals come from the reports themselves.
-    //
-    // Logged on every suppression on purpose. Deduplicating here is a backstop over whatever the
-    // builder's own `threshold` did, so silence would hide the builder handing back paths it was
-    // asked to withhold; a run that suppresses nothing says the threshold held. At `info` rather
-    // than `debug` because the level has to be one people run at for that reasoning to reach
-    // anyone: a pass whose paths are all repeats validates nothing, so at `debug` it prints its
-    // opening line and a timing line and says nothing about why a target that reported a full
-    // validation block earlier in the run reported none this time.
-    let mut to_validate = Vec::with_capacity(paths.len());
-    for (i, path) in paths.iter().enumerate() {
-        if stats.reported_chains.insert(chain_fingerprint(path)) {
-            to_validate.push(i);
-        } else {
-            info!(
-                "Suppressing a certification path already reported for {cert_filename} (offered again with threshold {threshold})"
-            );
-            suppressed += 1;
-        }
-    }
-
-    for i in to_validate {
-        let path = &mut paths[i];
-        info!(
-            "Validating {} certificate path for {}",
-            (path.intermediates.len() + 2),
-            path.target.decoded().tbs_certificate().subject()
-        );
-        let path_start = Instant::now();
-        staple_crls(path, &opts.crls);
-        #[cfg(feature = "revocation")]
-        staple_ocsp_responses(path, &opts.ocsp_responses);
-        let mut cpr = CertificationPathResults::new();
-
-        // fold RFC 5914 trust anchor constraints into the settings per RFC 5937; this is a no-op
-        // clone when enforcement is disabled, and validate_path does not perform it itself
-        let path_cps = match enforce_trust_anchor_constraints(cps, &path.trust_anchor) {
-            Ok(path_cps) => path_cps,
-            Err(e) => {
-                error!("Failed to enforce trust anchor constraints for {cert_filename} with {e:?}");
-                stats.invalid_paths_per_target += 1;
-                // Counted like any other reported path: it was found, judged and recorded as
-                // invalid, so leaving it out of the total would make the reports outnumber the paths.
-                reported += 1;
-                stats.path_reports.push(PathReport::from_path_results(
-                    path,
-                    &CertificationPathResults::new(),
-                    Some(&e),
-                    (Instant::now() - path_start).as_millis() as u64,
-                ));
-                continue;
-            }
-        };
-
-        #[cfg(not(feature = "revocation"))]
-        let r = pe.validate_path(pe, &path_cps, path, &mut cpr);
-
-        #[cfg(feature = "revocation")]
-        let mut r = pe.validate_path(pe, &path_cps, path, &mut cpr);
-
-        // Revocation checking rides the `revocation` feature, not `remote`: the async
-        // `check_revocation` does local-CRL/cached/stapled checks and gates only the
-        // network fetch on `remote` internally.
-        #[cfg(feature = "revocation")]
-        if r.is_ok() && path_cps.get_check_revocation_status() {
-            r = check_revocation(pe, &path_cps, path, &mut cpr).await;
-        }
-
-        // Taken before the results folder is written so it measures building and validating the
-        // path, which is what the field says it is, rather than that plus a directory of files.
-        let duration_ms = (Instant::now() - path_start).as_millis() as u64;
-
-        // Before the manifest is written, because the manifest is where the results go. Certificates
-        // already checked under an earlier path cost nothing here.
-        #[cfg(feature = "remote")]
-        if opts.check_uris {
-            if let Some(reports) = uri_reports.as_deref_mut() {
-                check_path_uris(pe, &path_cps, path, reports).await;
-            }
-        }
-
-        log_path(
-            pe,
-            &opts.results_folder,
-            path,
-            stats.paths_per_target + reported,
-            &PathLogDetails {
-                cpr: Some(&cpr),
-                cps: Some(&path_cps),
-                duration_ms: Some(duration_ms),
-                uri_reports: uri_reports.as_deref(),
-            },
-        );
-        reported += 1;
-        stats.path_reports.push(PathReport::from_path_results(
-            path,
-            &cpr,
-            r.as_ref().err(),
-            duration_ms,
-        ));
-        // Kept for a later export, with the settings this path was actually judged under rather than
-        // the run's -- `path_cps` carries the RFC 5937 trust anchor constraints folded in above, and
-        // a manifest reporting the run's settings would name inputs the path was not validated
-        // against. Paths that failed are kept too: a failure is the case someone most wants the
-        // material for. Cloned because `cpr` is moved into `stats` on the next line and the path
-        // belongs to the built set.
-        if let Some(retained) = retain.as_deref_mut() {
-            retained.push(RetainedPath {
-                target_name: name.to_string(),
-                path: path.clone(),
-                cps: path_cps.clone(),
-                cpr: cpr.clone(),
-                duration_ms,
-            });
-        }
-        stats.results.push(cpr);
-        match r {
-            Ok(_) => {
-                stats.valid_paths_per_target += 1;
-
-                info!("Successfully validated {cert_filename}");
-                if !opts.validate_all {
-                    break;
-                }
-            }
-            Err(e) => {
-                stats.invalid_paths_per_target += 1;
-
-                log_path(pe, &opts.error_folder, path, i, &PathLogDetails::default());
-                info!("Failed to validate {cert_filename} with {e:?}");
-                // A revoked end entity is the same certificate on every candidate path, so the
-                // first path to report it has settled the target and the rest cost a signature
-                // check and a revocation lookup to reach the same answer. Stop for the same reason
-                // and under the same condition as a successful path does: the run has what it came
-                // for, unless validate_all asked to see every path regardless.
-                let revoked =
-                    e == Error::PathValidation(PathValidationStatus::CertificateRevokedEndEntity);
-                if revoked {
-                    // Also settles the target for later dynamic-build passes, which skip it.
-                    stats.target_is_revoked = true;
-                    if !opts.validate_all {
-                        break;
-                    }
-                }
-            }
-        }
-
-        #[cfg(feature = "remote")]
-        if opts.dynamic_build {
-            // if we get here we are validating all possible paths with dynamic building. gather
-            // up URIs from the trust anchor
-            collect_uris_from_aia_and_sia_from_ta(&path.trust_anchor, fresh_uris);
-
-            // This is possibly overkill as CA certs are processed during preparing of partial
-            // paths following dynamic building. Without this, then URIs from certs in the
-            // intially deserialized CBOR may not be followed.
-            for c in path.intermediates.iter() {
-                collect_uris_from_aia_and_sia(c, fresh_uris);
-            }
-        }
-    }
-    stats.paths_per_target += paths.len() - suppressed;
-
-    let finish = Instant::now();
-    let duration2 = finish - start2;
-    // `paths.len()` is what the builder offered, not what was validated, and the two differ on
-    // every pass after the first. Saying which is which here is what keeps a pass that offered
-    // only repeats -- two lines and a microsecond timing -- from reading as a target whose paths
-    // went away, and it is where a total that did not grow between passes explains itself.
-    if 0 == suppressed {
-        info!(
-            "{:?} to build and validate {} path(s) for {}",
-            duration2,
-            paths.len(),
-            cert_filename
-        );
-    } else {
-        info!(
-            "{:?} to build and validate {} path(s) for {}; {} of the {} offered had been reported already and were not validated again",
-            duration2,
-            paths.len() - suppressed,
-            cert_filename,
-            suppressed,
-            paths.len()
-        );
     }
     Ok(())
 }
@@ -1390,14 +1323,16 @@ pub async fn validate_cert_bytes_retaining(
 /// This is the in-memory entry point for non-CLI frontends: no filesystem access occurs unless
 /// `opts` supplies results/error folders, and no dynamic building loop is performed (URIs collected
 /// while processing are discarded; callers wanting AIA/SIA chasing drive it themselves). CRLs
-/// supplied via `opts.crls` are stapled into candidate paths by issuer name prior to validation.
+/// supplied via `opts.crls` are stapled into each path before validation, at each position whose
+/// certificate a CRL is in scope for and current at the time of interest, the newest where several
+/// are.
 ///
 /// Progress events are conveyed to the optional `progress` callback as each target is processed.
 /// Path-level events are emitted after the paths for a target have been processed (i.e., events
 /// stream between targets, not within a target).
 #[cfg(feature = "std")]
 pub async fn validate_targets(
-    pe: &PkiEnvironment,
+    pe: &mut PkiEnvironment,
     cps: &CertificationPathSettings,
     targets: &[(String, Vec<u8>)],
     opts: &ValidateOpts,
@@ -1422,7 +1357,7 @@ pub async fn validate_targets(
 // See `validate_cert_bytes_retaining`: `uri_reports` is mutated only under `remote`.
 #[cfg_attr(not(feature = "remote"), allow(unused_mut))]
 pub async fn validate_targets_retaining(
-    pe: &PkiEnvironment,
+    pe: &mut PkiEnvironment,
     cps: &CertificationPathSettings,
     targets: &[(String, Vec<u8>)],
     opts: &ValidateOpts,
@@ -1433,7 +1368,6 @@ pub async fn validate_targets_retaining(
     let mut retained: Vec<RetainedPath> = vec![];
     let start = Instant::now();
     let mut stats = PathValidationStatsGroup::new();
-    let mut fresh_uris: Vec<String> = vec![];
     let mut target_reports: Vec<TargetReport> = vec![];
     let mut totals = ReportTotals::default();
 
@@ -1463,8 +1397,6 @@ pub async fn validate_targets_retaining(
             der.as_slice(),
             stats_for_target,
             opts,
-            &mut fresh_uris,
-            0,
             retain.then_some(&mut retained),
             uri_reports.as_deref_mut(),
         )
@@ -1534,105 +1466,37 @@ pub async fn validate_targets_retaining(
     (report, retained)
 }
 
-/// validate_cert_folder recursively traverses the given `certs_folder` and invokes `validate_cert_file`
-/// for each .der, .crt or .cer file that is found.
+/// validate_cert_folder recursively traverses the given `certs_folder` and validates each .der,
+/// .crt or .cer file that is found.
 #[cfg(feature = "std")]
 pub async fn validate_cert_folder(
-    pe: &PkiEnvironment,
+    pe: &mut PkiEnvironment,
     cps: &CertificationPathSettings,
     certs_folder: &str,
     stats: &mut PathValidationStatsGroup,
     opts: &ValidateOpts,
-    fresh_uris: &mut Vec<String>,
-    threshold: usize,
 ) {
-    validate_cert_folder_retaining(
-        pe,
-        cps,
-        certs_folder,
-        stats,
-        opts,
-        fresh_uris,
-        threshold,
-        None,
-        None,
-    )
-    .await
+    validate_cert_folder_retaining(pe, cps, certs_folder, stats, opts, None, None).await
 }
 
 /// As [`validate_cert_folder`], additionally pushing each validated path onto `retain` when one is
 /// given, so the artifacts behind a folder run can be exported without validating a second time.
 ///
-/// The sink is reborrowed rather than moved: every file the walk reaches, at whatever depth,
-/// contributes to the one collection the caller passed in.
+/// Every file the walk reaches, at whatever depth, is read once into a [`TargetSet`] and the set is
+/// validated in one pass against the sources registered on `pe`.
 #[cfg(feature = "std")]
-#[allow(clippy::too_many_arguments)]
-// See `validate_cert_bytes_retaining`: `uri_reports` is mutated only under `remote`.
-#[cfg_attr(not(feature = "remote"), allow(unused_mut))]
 pub async fn validate_cert_folder_retaining(
-    pe: &PkiEnvironment,
+    pe: &mut PkiEnvironment,
     cps: &CertificationPathSettings,
     certs_folder: &str,
     stats: &mut PathValidationStatsGroup,
     opts: &ValidateOpts,
-    fresh_uris: &mut Vec<String>,
-    threshold: usize,
-    mut retain: Option<&mut Vec<RetainedPath>>,
-    mut uri_reports: Option<&mut UriCheckReports>,
+    retain: Option<&mut Vec<RetainedPath>>,
+    uri_reports: Option<&mut UriCheckReports>,
 ) {
-    for entry in WalkDir::new(certs_folder) {
-        match entry {
-            Ok(e) => {
-                let path = e.path();
-                // `WalkDir` descends on its own, so every file in every subfolder arrives here and a
-                // directory entry is the traversal passing through. Walking it again reached a file
-                // once per route to it -- a certificate four levels down was validated eight times,
-                // measured, and its no-paths diagnosis written eight times with it.
-                if e.file_type().is_dir() {
-                    continue;
-                }
-                {
-                    let mut do_validate = false;
-                    if let Some(filename) = path.to_str() {
-                        if let Some(ext) = path.extension().and_then(OsStr::to_str) {
-                            if SINGLE_CERT_EXTENSIONS.contains(&ext) {
-                                do_validate = true;
-                            }
-                        }
-
-                        if do_validate {
-                            stats.init_for_target(filename);
-                            if let Some(stats_for_file) = stats.get_mut(filename) {
-                                if opts.validate_all
-                                    || (stats_for_file.valid_paths_per_target == 0
-                                        && !stats_for_file.target_is_revoked)
-                                {
-                                    // validate when validating all or we don't have a definitive answer yet
-                                    let _ = validate_cert_file(
-                                        pe,
-                                        cps,
-                                        filename,
-                                        stats_for_file,
-                                        opts,
-                                        fresh_uris,
-                                        threshold,
-                                        retain.as_deref_mut(),
-                                        uri_reports.as_deref_mut(),
-                                    )
-                                    .await;
-                                }
-                            }
-                        } else {
-                            info!("Skipping {filename}");
-                        }
-                    }
-                }
-            }
-            _ => {
-                error!("Failed to unwrap entry in {certs_folder}");
-            }
-        }
-    }
+    let mut targets = TargetSet::new();
+    targets.add_folder(certs_folder, stats);
+    validate_registered(pe, cps, &targets, stats, opts, retain, uri_reports).await;
 }
 
 /// Gathers the certificates a generation run puts in the store it writes.

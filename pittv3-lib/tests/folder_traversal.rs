@@ -7,9 +7,8 @@
 //! route, so a certificate four levels down was validated eight times, its path built eight times
 //! and its no-paths diagnosis written eight times.
 //!
-//! `files_processed` is the counter that shows it, incremented once per call in
-//! `validate_cert_file` before any path building, so it counts visits whatever the run then makes
-//! of the certificate.
+//! `files_processed` is the counter that shows it, incremented once each time a target is read,
+//! before any path building, so it counts visits whatever the run then makes of the certificate.
 #![cfg(feature = "std")]
 
 use std::fs;
@@ -32,18 +31,9 @@ fn visits(folder: &str) -> PathValidationStatsGroup {
     let cps = CertificationPathSettings::default();
     let opts = ValidateOpts::from_args(&Pittv3Args::default());
     let mut stats = PathValidationStatsGroup::new();
-    let mut fresh_uris = vec![];
 
     tokio_test::block_on(validate_cert_folder_retaining(
-        &pe,
-        &cps,
-        folder,
-        &mut stats,
-        &opts,
-        &mut fresh_uris,
-        0,
-        None,
-        None,
+        &mut pe, &cps, folder, &mut stats, &opts, None, None,
     ));
     stats
 }

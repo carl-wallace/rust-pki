@@ -42,7 +42,7 @@ fn build_pe(flavor: &str, cps: &CertificationPathSettings) -> PkiEnvironment {
     });
     cert_source.initialize(cps).unwrap();
     cert_source.find_all_partial_paths(&pe, cps);
-    pe.add_certificate_source(Box::new(cert_source));
+    pe.set_certificate_source(cert_source);
 
     pe
 }
@@ -77,13 +77,13 @@ fn retained_paths_are_kept_only_when_asked() {
     let flavor = "PKITS_data_p256/certs";
     let mut cps = base_settings();
     cps.set_check_revocation_status(false);
-    let pe = build_pe(flavor, &cps);
+    let mut pe = build_pe(flavor, &cps);
     let targets = targets(flavor);
 
     // Declining to retain costs the caller nothing and yields nothing to export from.
     let (report, retained): (_, Vec<RetainedPath>) =
         tokio_test::block_on(validate_targets_retaining(
-            &pe,
+            &mut pe,
             &cps,
             &targets,
             &ValidateOpts::default(),
@@ -98,7 +98,7 @@ fn retained_paths_are_kept_only_when_asked() {
     // Retaining yields exactly the paths the report accounts for, failures included.
     let (report, retained): (_, Vec<RetainedPath>) =
         tokio_test::block_on(validate_targets_retaining(
-            &pe,
+            &mut pe,
             &cps,
             &targets,
             &ValidateOpts::default(),
@@ -124,11 +124,11 @@ fn a_retained_path_carries_what_an_export_needs() {
     let flavor = "PKITS_data_p256/certs";
     let mut cps = base_settings();
     cps.set_check_revocation_status(false);
-    let pe = build_pe(flavor, &cps);
+    let mut pe = build_pe(flavor, &cps);
 
     let (_report, retained): (_, Vec<RetainedPath>) =
         tokio_test::block_on(validate_targets_retaining(
-            &pe,
+            &mut pe,
             &cps,
             &targets(flavor),
             &ValidateOpts::default(),

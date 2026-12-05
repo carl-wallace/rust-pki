@@ -1,18 +1,16 @@
-//! A chain reported once is not reported again, across calls that share one [`PathValidationStats`].
+//! A path found and not validated is still counted as found, once.
 //!
-//! Dynamic path building validates a target more than once: each pass hands the builder a higher
-//! threshold and revalidates what comes back, so the same chain is routinely offered again. The
-//! totals and the result-folder indices are keyed on what was *reported*, so a chain counted twice
-//! makes a run announce more paths than it found — which is how a desktop run reported ten paths
-//! where the same material yielded five in the browser (fixed in `4cf9a933`).
+//! The defect this was written for: dynamic path building validates a target more than once, each
+//! pass offering the paths through what it fetched, and a chain counted twice made a run announce
+//! more paths than it found -- a desktop run reported ten paths where the same material yielded five
+//! in the browser (fixed in `4cf9a933`). The condition it needed is an early exit: with
+//! `validate_all` off, validation stops at the first success, so any candidate after it goes
+//! unreached, and recording a chain only where it was *validated* missed exactly those.
 //!
-//! The condition the defect needed is an early exit: with `validate_all` off the validation loop
-//! stops at the first success, so any candidate after it goes unreached. Recording a chain where it
-//! was *validated* therefore missed exactly those, and they were counted again next time. Recording
-//! where it is *offered* is what this pins.
-//! Gated on `rsa` as well as `std`: without a verifier for the Web PKI's signatures no path
-//! validates, the loop never stops early, and the test would pass without exercising what it is for.
-//! `certval.yml` runs it as its own leg for that reason -- a default-feature test run skips it.
+//! Remembering which paths were tried across passes is now certval's: a `BuildAndValidate` run
+//! validates and reports each path at most once however many passes offer it, and its tests pin
+//! that. Each call here is a run of its own, so what is left to pin on pittv3's side is the counting:
+//! the unreached candidate is counted as found, once, and only the validated path is reported.
 #![cfg(all(feature = "std", feature = "rsa"))]
 
 use certval::*;
@@ -48,7 +46,7 @@ fn environment(cps: &CertificationPathSettings) -> PkiEnvironment {
     let mut pe = PkiEnvironment::default();
     pe.populate_5280_pki_environment();
     pe.add_trust_anchor_source(Box::new(ta_store));
-    pe.add_certificate_source(Box::new(cert_source));
+    pe.set_certificate_source(cert_source);
     pe
 }
 
@@ -63,9 +61,9 @@ fn multi_path_target() -> (String, Vec<u8>) {
 }
 
 #[test]
-fn a_chain_already_reported_is_not_counted_again() {
+fn an_unreached_candidate_is_counted_as_found_once() {
     let cps = settings();
-    let pe = environment(&cps);
+    let mut pe = environment(&cps);
     // Stops at the first valid path, leaving the second candidate unreached -- the state the
     // defect needed, and the default a run uses unless asked for every path.
     let opts = ValidateOpts {
@@ -75,29 +73,24 @@ fn a_chain_already_reported_is_not_counted_again() {
     let (name, bytes) = multi_path_target();
 
     let mut stats = PathValidationStats::default();
-    let mut uris = vec![];
     let _ = tokio_test::block_on(validate_cert_bytes(
-        &pe, &cps, &name, &bytes, &mut stats, &opts, &mut uris, 0,
+        &mut pe, &cps, &name, &bytes, &mut stats, &opts,
     ));
 
     assert!(
         stats.valid_paths_per_target > 0,
-        "a path has to validate for the loop to stop early; without that this test proves nothing"
+        "a path has to validate for the run to stop early; without that this test proves nothing"
     );
 
-    let first = stats.paths_per_target;
+    let found = stats.paths_per_target;
     assert!(
-        first > 1,
-        "the target must offer more than one candidate or the early exit has nothing to skip, got {first}"
+        found > 1,
+        "the target must offer more than one candidate or the early exit has nothing to skip, got {found}"
     );
-
-    // The same target again with the same stats, as the next dynamic-building pass does.
-    let _ = tokio_test::block_on(validate_cert_bytes(
-        &pe, &cps, &name, &bytes, &mut stats, &opts, &mut uris, 0,
-    ));
-
+    // Stopped at the first valid path: one reported, the rest found and not reached.
+    assert_eq!(stats.path_reports.len(), 1);
     assert_eq!(
-        stats.paths_per_target, first,
-        "every chain was already reported, so the second call must add nothing"
+        stats.valid_paths_per_target + stats.invalid_paths_per_target,
+        1
     );
 }
