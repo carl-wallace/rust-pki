@@ -6,47 +6,133 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 and are retained as history. None was published to crates.io. For what the crate does now,
 see the most recent entry.*
 
-## [0.1.0] - 2022-01-30 
-
-Initial release including basic path building and validation support.
-
-## [0.1.1] - 2022-03-31
+## [0.2.0-rc.5]
 
 ### Added
-- Added initial support for determining revocation status via CRLs.
-- Added initial support for determining revocation status via OCSP.
-- Added set of five feature gates to offer varying levels of support, from no-std environment 
-with path validation support only up through environment with std support, dynamic path building support, 
-and revocation status determination support.
-- Added test cases. Code coverage across certval and pittv3 (including use of some manually executed tests to augment test
-cases in the repo) is roughly 90%.
+- Added dynamic path building support to certval, using code adapted from the dynamic building support
+  from pittv3. The desktop and CLI versions of pittv3 have been updated to use certval's dynamic building.
+  The WASM version did not change to use certval owing to the reliance on the backend service for fetching.
+- `BuildAndValidate` builds and validates paths for a set of targets against the certificate
+  source the caller set on the `PkiEnvironment`. `StopAt::FirstValid` stops work on a target at
+  its first validated path; `StopAt::Exhausted` validates every path found. Two modes are
+  provided: `run` (async, fetching between passes) and `run_local` (synchronous, a single pass
+  without fetching). `run` returns a `DynamicBuildSummary` saying what the loop did and why it
+  stopped; what each path concluded is told to the observer. Both, along with
+  `build_and_validate`, `CertificateFetcher` and `NoFetcher`, are available in builds without
+  `std`, where `run` checks revocation as `run_local` does, using local and stapled sources, and
+  reports no path timings.
+- The caller can customize behavior using four new traits: `BuildObserver`, `LocalBuildObserver`,
+  `Stapler` and `CertificateFetcher`. The `BuildObserver` and `LocalBuildObserver` traits receive
+  information about each path that is processed in the form of a `PathRecord`. This can be used to
+  implement logging. `BuildObserver` is async, and can support URI checking as each path is
+  validated. `LocalBuildObserver` is sync and cannot support URI checking. The `NoObserver`
+  implementation has been provided when no post-processing is desired. `Stapler` can be used to
+  add revocation data to a path prior to validation. `StapledRevocationData` is provided for this
+  purpose. The `NoStapler` implementation is available when stapling support is not desired. The
+  `CertificateFetcher` trait defines support for fetching certificates during dynamic
+  certification path building. `HttpCertificateFetcher` is available under the `remote` feature
+  and retrieves artifacts from the network, saving them in memory (`new`) or in a download folder
+  between runs (`with_download_folder`). `NoFetcher` is provided for when fetching is not desired.
+- `validate_one_path` and `validate_one_path_local` each validate one path, with trust anchor
+  constraints enforced per configuration and revocation checked per configuration and available
+  features. `validate_one_path` requires `std` and can check revocation status using remote
+  sources when `remote` is enabled. `validate_one_path_local` is available with or without `std`
+  and checks revocation status using local and stapled sources.
+- `build_and_validate` provides a simple API for executing a single `BuildAndValidate` run for one target,
+  returning a `BuildOutcome` with every path tried.
+- `PkiEnvironment::set_certificate_source` sets the certificate source dynamic building reads and
+  adds fetched certificates to, alongside any added with `add_certificate_source`;
+  `certificate_source` and `take_certificate_source` read and remove it, and
+  `clear_certificate_sources` clears it with the rest. Dynamic building needs the set source to be
+  the only one: otherwise it makes its first pass and stops with
+  `DynamicBuildStop::MultipleCertificateSources`. Path building and the certificate lookups
+  (`get_paths_for_target`, `get_certificates`, `get_cert_by_name`, `get_intermediates`,
+  `get_intermediates_by_skid`) consult every source, each building paths among its own
+  certificates.
+- `PkiEnvironment::set_certificate_source` sets a certificate source alongside any added with
+  `add_certificate_source`; `certificate_source` and `take_certificate_source` read and remove it,
+  and `clear_certificate_sources` clears it with the rest. Path building and the certificate
+  lookups (`get_paths_for_target`, `get_certificates`, `get_cert_by_name`, `get_intermediates`,
+  `get_intermediates_by_skid`) consult every source, each building paths among its own
+  certificates; a non-zero `threshold` is meaningful only when one source is registered. Dynamic
+  building adds what it fetches to the set source and needs it to be the only one: otherwise it
+  makes its first pass and stops with `DynamicBuildStop::MultipleCertificateSources`.
+- `CertSource::merge` and `CertSource::merge_cbor` add another source's certificates, compared by
+  content, without its partial paths.
 
-### Changes
-- Improved logging output.
-- Reorganized library into set of six cooperating modules.
-- Refactored PkiEnvironment and associated trait objects so the Sync trait is automatically derived.
-- Added support for serializing/deserializing CertificationPathSettings objects. Decoupled CertificationPathSettings and
-CertificationPathResults and added proc macros to generate getters/setters for CertificationPathResults.
-- Aligned with changes to Rust Crypto formats library.
+### Changed
+- `collect_uris_from_aia_and_sia_from_ta` and `collect_uris_from_aia_and_sia_for_graph_build` now
+  build without `std`.
+- `MemoryCrlSource` now returns only the CRLs whose scope covers the provided certificate, using the
+  same check CRL processing applies, rather than every CRL whose issuer name matches.
 
-## [0.1.2] - 2023-01-24
+## [0.2.0-rc.4]
 
-- Aligned with significant changes to the formats repo, i.e., change from no-copy to owned types.
-- Add PQC support with associated pqc feature flag to turn off/on.
-- Modify or temporarily comment out test cases due to artifact expiration.
+### Added
+- `PS_EXCLUDED_KEYS` (`get_excluded_keys`, `set_excluded_keys`) lists SHA-256 digests of keys, as
+  `key_digest` computes them from a DER `SubjectPublicKeyInfo`, that may appear on no certification
+  path: `check_excluded_keys`, run by `validate_path_rfc5280` right after the validity check, fails a
+  path whose trust anchor, intermediate CA or target carries one, with the new
+  `PathValidationStatus::ExcludedKey`. Empty by default, which checks nothing.
+- `PkiEnvironment::preload_crls` verifies, ahead of need, the CRLs the environment's CRL sources
+  already hold for each registered trust anchor and CA certificate, with the checks a CRL passes on
+  first use, and offers each to its source for retention in memory; nothing is fetched. It returns
+  a `CrlPreloadReport`. `CrlSource::get_crl_candidates_for_issuer` (default: none) supplies those
+  CRLs; `CrlSourceFolders` implements it.
+- `PkiEnvironment::get_certificates` returns the certificates of every registered certificate
+  source, as `get_trust_anchors` does for anchors.
 
-## [0.1.3] - 2023-07-28
+### Fixed
+- `CertificateListHeader` decodes a v1 CRL, whose `version` field is absent, as `Version::V1`, so a
+  v1 CRL is indexed. Processing a v1 CRL still waits on an x509-cert release that accepts it.
 
-- Use log macros directly, instead of a through a wrapper. The log crate is no longer optional.
-- Continued move towards using owned types. Refactored some trait implementations and added new CertVector trait in support of this. Eliminated CertificationPathBuilder trait and moved get_paths_for_target to CertificateSource. CertSource and TaSource fields are no longer public.
-- Implemented support for [draft-ietf-lamps-x509-policy-graph-01](https://datatracker.ietf.org/doc/html/draft-ietf-lamps-x509-policy-graph-01) as an optional policy processing implementation.
-- Added a few TryFrom implementations to simplify creation of PDVTrustAnchorChoice and PDVCertificate instances.
-- Added webpki feature to allow instantiating TaSource instance using trust anchors from the [webpki-roots](https://crates.io/crates/webpki-roots) crate.
+## [0.2.0-rc.3]
+
+### Added
+- With `pqc`, `calculate_hash_rust_crypto` computes SHAKE128 and SHAKE256 (`PKIXALG_SHAKE128`,
+  `PKIXALG_SHAKE256`) with RFC 8702's 256- and 512-bit outputs, the digests RFC 9814 pairs with
+  SLH-DSA's SHAKE parameter sets in CMS.
+- `PS_REVOCATION_CACHE_LIFETIME` bounds how long a revocation status determination is cached: until
+  the earlier of the CRL or OCSP response's `nextUpdate` and its `thisUpdate` plus the lifetime, so
+  a newer CRL or OCSP response on hand is consulted sooner. The default, zero, applies no bound and
+  caches until `nextUpdate`, as before.
+- `CertificateListHeader` decodes a CRL's issuer, dates and extensions without decoding its revoked
+  certificate entries, and `get_crl_info_from_header` builds a `CrlInfo` from one.
+  `CrlSourceFolders` indexes CRLs this way.
+- `CrlSource::get_crl_candidates` and `CrlSource::load_crl`, with default implementations, let a
+  source describe the CRLs it holds for a certificate by `CrlCandidate` (thisUpdate, nextUpdate, CRL
+  number) and read one only when asked. `CrlSourceFolders` and `MemoryCrlSource` describe CRLs
+  without reading or copying them.
+
+### Changed
+- `cms` 0.3.0-rc.2, `x509-ocsp` 0.3.0-rc.1 and `rsa` 0.10.0, the first stable `rsa` 0.10, which
+  clears `cargo audit`'s RUSTSEC-2023-0071 report against the release candidates. `rsa` 0.10.0 puts
+  PKCS #1 v1.5 behind a `pkcs1v15` feature, which certval's `rsa` feature now enables; a crate that
+  depends on `rsa` alongside certval and uses PKCS #1 v1.5 enables it too.
+- When several CRLs for a certificate are present, `check_revocation` and `check_revocation_local`
+  try them newest first (latest thisUpdate, then highest CRL number) across every registered
+  `CrlSource`, and the first that processes answers. When a newer CRL fails, for example because its
+  signature does not verify, the next-newest answers, and its status may differ from what the newer
+  CRL lists. CRLs that cannot cover the time of interest are not read. The revocation check on a
+  delegated OCSP responder's certificate walks the same order, where it had rejected the response
+  when any CRL listed the responder.
+
+## [0.2.0-rc.2]
+
+### Changed
+- The minimum supported Rust version is 1.89.
+- `cms` 0.3.0-rc.1, `rsa` 0.10.0-rc.21 and `pkcs1` 0.8.0, so that certval can be used alongside
+  crates that need `cms` rc.1, such as `pkcs12` 0.2.0-rc.0 and `x509-tsp` 0.2.0-rc.0. `cms` rc.1 is
+  rc.0 with documentation changes and needs `rsa` rc.20 or later; `rsa` from rc.20 needs `pkcs1`
+  0.8.
+- `certval::ocsp` re-exports the RustCrypto `x509-ocsp` crate, now published as 0.3.0-rc.0, in
+  place of the copy of it certval carried. The types and their names are unchanged, so code that
+  uses them through `certval::ocsp` still compiles; they are now the same types as `x509_ocsp`'s.
 
 ## [0.2.0-rc.1] - 2026-10-29
 
 First published release. Versions 0.1.0 through 0.1.4 were used internally and never published to
-crates.io; the entries above are retained as history. This entry describes what the library is
+crates.io; the entries below are retained as history. This entry describes what the library is
 rather than how it changed — the commit history covers the latter.
 
 ### What certval does
@@ -149,65 +235,39 @@ code that uses the types through `certval::ocsp` will still work.
 **1.88.** MSRV increases are not considered breaking changes and can happen in patch releases,
 matching the policy of the RustCrypto crates this library is built on.
 
-## [0.2.0-rc.2]
+## [0.1.3] - 2023-07-28
 
-### Changed
-- The minimum supported Rust version is 1.89.
-- `cms` 0.3.0-rc.1, `rsa` 0.10.0-rc.21 and `pkcs1` 0.8.0, so that certval can be used alongside
-  crates that need `cms` rc.1, such as `pkcs12` 0.2.0-rc.0 and `x509-tsp` 0.2.0-rc.0. `cms` rc.1 is
-  rc.0 with documentation changes and needs `rsa` rc.20 or later; `rsa` from rc.20 needs `pkcs1`
-  0.8.
-- `certval::ocsp` re-exports the RustCrypto `x509-ocsp` crate, now published as 0.3.0-rc.0, in
-  place of the copy of it certval carried. The types and their names are unchanged, so code that
-  uses them through `certval::ocsp` still compiles; they are now the same types as `x509_ocsp`'s.
+- Use log macros directly, instead of a through a wrapper. The log crate is no longer optional.
+- Continued move towards using owned types. Refactored some trait implementations and added new CertVector trait in support of this. Eliminated CertificationPathBuilder trait and moved get_paths_for_target to CertificateSource. CertSource and TaSource fields are no longer public.
+- Implemented support for [draft-ietf-lamps-x509-policy-graph-01](https://datatracker.ietf.org/doc/html/draft-ietf-lamps-x509-policy-graph-01) as an optional policy processing implementation.
+- Added a few TryFrom implementations to simplify creation of PDVTrustAnchorChoice and PDVCertificate instances.
+- Added webpki feature to allow instantiating TaSource instance using trust anchors from the [webpki-roots](https://crates.io/crates/webpki-roots) crate.
 
-## [0.2.0-rc.4]
+## [0.1.2] - 2023-01-24
 
-### Added
-- `PS_EXCLUDED_KEYS` (`get_excluded_keys`, `set_excluded_keys`) lists SHA-256 digests of keys, as
-  `key_digest` computes them from a DER `SubjectPublicKeyInfo`, that may appear on no certification
-  path: `check_excluded_keys`, run by `validate_path_rfc5280` right after the validity check, fails a
-  path whose trust anchor, intermediate CA or target carries one, with the new
-  `PathValidationStatus::ExcludedKey`. Empty by default, which checks nothing.
-- `PkiEnvironment::preload_crls` verifies, ahead of need, the CRLs the environment's CRL sources
-  already hold for each registered trust anchor and CA certificate, with the checks a CRL passes on
-  first use, and offers each to its source for retention in memory; nothing is fetched. It returns
-  a `CrlPreloadReport`. `CrlSource::get_crl_candidates_for_issuer` (default: none) supplies those
-  CRLs; `CrlSourceFolders` implements it.
-- `PkiEnvironment::get_certificates` returns the certificates of every registered certificate
-  source, as `get_trust_anchors` does for anchors.
+- Aligned with significant changes to the formats repo, i.e., change from no-copy to owned types.
+- Add PQC support with associated pqc feature flag to turn off/on.
+- Modify or temporarily comment out test cases due to artifact expiration.
 
-### Fixed
-- `CertificateListHeader` decodes a v1 CRL, whose `version` field is absent, as `Version::V1`, so a
-  v1 CRL is indexed. Processing a v1 CRL still waits on an x509-cert release that accepts it.
-
-## [0.2.0-rc.3]
+## [0.1.1] - 2022-03-31
 
 ### Added
-- With `pqc`, `calculate_hash_rust_crypto` computes SHAKE128 and SHAKE256 (`PKIXALG_SHAKE128`,
-  `PKIXALG_SHAKE256`) with RFC 8702's 256- and 512-bit outputs, the digests RFC 9814 pairs with
-  SLH-DSA's SHAKE parameter sets in CMS.
-- `PS_REVOCATION_CACHE_LIFETIME` bounds how long a revocation status determination is cached: until
-  the earlier of the CRL or OCSP response's `nextUpdate` and its `thisUpdate` plus the lifetime, so
-  a newer CRL or OCSP response on hand is consulted sooner. The default, zero, applies no bound and
-  caches until `nextUpdate`, as before.
-- `CertificateListHeader` decodes a CRL's issuer, dates and extensions without decoding its revoked
-  certificate entries, and `get_crl_info_from_header` builds a `CrlInfo` from one.
-  `CrlSourceFolders` indexes CRLs this way.
-- `CrlSource::get_crl_candidates` and `CrlSource::load_crl`, with default implementations, let a
-  source describe the CRLs it holds for a certificate by `CrlCandidate` (thisUpdate, nextUpdate, CRL
-  number) and read one only when asked. `CrlSourceFolders` and `MemoryCrlSource` describe CRLs
-  without reading or copying them.
+- Added initial support for determining revocation status via CRLs.
+- Added initial support for determining revocation status via OCSP.
+- Added set of five feature gates to offer varying levels of support, from no-std environment 
+with path validation support only up through environment with std support, dynamic path building support, 
+and revocation status determination support.
+- Added test cases. Code coverage across certval and pittv3 (including use of some manually executed tests to augment test
+cases in the repo) is roughly 90%.
 
-### Changed
-- `cms` 0.3.0-rc.2, `x509-ocsp` 0.3.0-rc.1 and `rsa` 0.10.0, the first stable `rsa` 0.10, which
-  clears `cargo audit`'s RUSTSEC-2023-0071 report against the release candidates. `rsa` 0.10.0 puts
-  PKCS #1 v1.5 behind a `pkcs1v15` feature, which certval's `rsa` feature now enables; a crate that
-  depends on `rsa` alongside certval and uses PKCS #1 v1.5 enables it too.
-- When several CRLs for a certificate are present, `check_revocation` and `check_revocation_local`
-  try them newest first (latest thisUpdate, then highest CRL number) across every registered
-  `CrlSource`, and the first that processes answers. When a newer CRL fails, for example because its
-  signature does not verify, the next-newest answers, and its status may differ from what the newer
-  CRL lists. CRLs that cannot cover the time of interest are not read. The revocation check on a
-  delegated OCSP responder's certificate walks the same order, where it had rejected the response
-  when any CRL listed the responder.
+### Changes
+- Improved logging output.
+- Reorganized library into set of six cooperating modules.
+- Refactored PkiEnvironment and associated trait objects so the Sync trait is automatically derived.
+- Added support for serializing/deserializing CertificationPathSettings objects. Decoupled CertificationPathSettings and
+CertificationPathResults and added proc macros to generate getters/setters for CertificationPathResults.
+- Aligned with changes to Rust Crypto formats library.
+
+## [0.1.0] - 2022-01-30 
+
+Initial release including basic path building and validation support.

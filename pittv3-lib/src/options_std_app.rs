@@ -114,7 +114,7 @@ pub fn options_std_app(args: &Pittv3Args) {
     // this exact key.
     pe.add_signature_cache(Box::new(DefaultSignatureVerificationCache::new()));
     pe.add_trust_anchor_source(Box::new(ta_store.clone()));
-    pe.add_certificate_source(Box::new(cert_source.clone()));
+    pe.set_certificate_source(cert_source.clone());
 
     let mut stats = PathValidationStatsGroup::new();
 

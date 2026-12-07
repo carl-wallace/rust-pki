@@ -90,7 +90,7 @@ pub fn options_no_std(args: &Pittv3Args) {
     // this exact key.
     pe.add_signature_cache(Box::new(DefaultSignatureVerificationCache::new()));
     pe.add_trust_anchor_source(Box::new(ta_store.clone()));
-    pe.add_certificate_source(Box::new(cert_source.clone()));
+    pe.set_certificate_source(cert_source.clone());
 
     let mut stats = PathValidationStatsGroup::new();
 
@@ -159,7 +159,10 @@ pub fn options_no_std(args: &Pittv3Args) {
         totals.valid_paths_per_target += s.valid_paths_per_target;
         totals.invalid_paths_per_target += s.invalid_paths_per_target;
 
-        // say why the count is zero, where the count is reported
+        // Say why the count is zero where the count is reported, not only in the structured report
+        if let Some((_status, reason)) = &s.no_path_reason {
+            info!("\t * No certification path was found because of an error processing the target: {reason}");
+        }
         if 0 == s.paths_per_target {
             for hint in &s.no_paths_hints {
                 info!("\t * {}", hint);

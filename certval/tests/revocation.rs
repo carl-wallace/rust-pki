@@ -325,7 +325,8 @@ fn keep_entries_in_memory_sustains_revocation_cache() {
 // Server CA 1B as CA certificate) are verified and kept before any certificate needs them, so the
 // target is answered from the kept serials without process_crl having run. At a later time of
 // interest, when both CRLs have gone stale since the folder was indexed, the same checks first use
-// applies refuse them and nothing is kept.
+// applies refuse them and nothing is kept. The CA certificate is found whether its source was set
+// with set_certificate_source or added with add_certificate_source.
 #[cfg(all(feature = "revocation", feature = "std", feature = "rsa"))]
 #[test]
 fn preload_crls_keeps_the_registered_issuers_crls() {
@@ -343,7 +344,7 @@ fn preload_crls_keeps_the_registered_issuers_crls() {
     d.push("tests/examples/makaan.com/crls");
     let folder = d.as_path().to_str().unwrap().to_string();
 
-    let preload_at = |toi: TimeOfInterest| {
+    let preload_at = |toi: TimeOfInterest, added: bool| {
         let mut cps = CertificationPathSettings::new();
         cps.set_time_of_interest(toi);
 
@@ -370,7 +371,11 @@ fn preload_crls_keeps_the_registered_issuers_crls() {
         let mut pe = PkiEnvironment::new();
         pe.populate_5280_pki_environment();
         pe.add_trust_anchor_source(Box::new(ta_source));
-        pe.add_certificate_source(Box::new(cert_source));
+        if added {
+            pe.add_certificate_source(Box::new(cert_source));
+        } else {
+            pe.set_certificate_source(cert_source);
+        }
         pe.add_crl_source(Box::new(Arc::clone(&store)));
         assert_eq!(
             store.get_status(&ee, ca.decoded(), toi),
@@ -382,23 +387,25 @@ fn preload_crls_keeps_the_registered_issuers_crls() {
     };
 
     let toi = TimeOfInterest::from_unix_secs(1647011592).unwrap();
-    let (report, store) = preload_at(toi);
-    assert_eq!(report.issuers, 2);
-    assert_eq!(
-        report.loaded, 2,
-        "the root's CRL and Server CA 1B's: {report:?}"
-    );
-    assert!(report.failed.is_empty(), "{report:?}");
-    assert!(report.without_crl.is_empty(), "{report:?}");
-    assert_eq!(
-        store.get_status(&ee, ca.decoded(), toi),
-        PathValidationStatus::Valid,
-        "answered from the preloaded CRL"
-    );
+    for added in [false, true] {
+        let (report, store) = preload_at(toi, added);
+        assert_eq!(report.issuers, 2, "added: {added}");
+        assert_eq!(
+            report.loaded, 2,
+            "the root's CRL and Server CA 1B's (added: {added}): {report:?}"
+        );
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(report.without_crl.is_empty(), "{report:?}");
+        assert_eq!(
+            store.get_status(&ee, ca.decoded(), toi),
+            PathValidationStatus::Valid,
+            "answered from the preloaded CRL (added: {added})"
+        );
+    }
 
     // A year on, both CRLs are past nextUpdate: refused, reported, and nothing kept.
     let later = TimeOfInterest::from_unix_secs(1647011592 + 365 * 24 * 3600).unwrap();
-    let (report, store) = preload_at(later);
+    let (report, store) = preload_at(later, false);
     assert_eq!(report.loaded, 0, "{report:?}");
     assert_eq!(report.failed.len(), 2, "{report:?}");
     assert_eq!(

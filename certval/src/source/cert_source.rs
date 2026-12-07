@@ -19,7 +19,7 @@
 //! // [`find_all_partial_paths`](crate::CertSource::find_all_partial_paths) to discover them.
 //!
 //! // add cert_source to provide access to intermediate CA certificates
-//!  pe.add_certificate_source(Box::new(cert_source.clone()));
+//! pe.set_certificate_source(cert_source.clone());
 //! ```
 //!
 //! [`CertSource`] instances are used when preparing a serialized file containing intermediate CA
@@ -28,7 +28,7 @@
 
 use alloc::{
     boxed::Box,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
 };
 use alloc::{format, vec, vec::Vec};
@@ -563,7 +563,7 @@ impl BuffersAndPaths {
 /// let mut cert_source = CertSource::new_from_cbor(cbor)?;
 /// cert_source.initialize(&cps)?;
 ///
-/// pe.add_certificate_source(Box::new(cert_source));
+/// pe.set_certificate_source(cert_source);
 /// # Ok(())
 /// # }
 /// ```
@@ -680,6 +680,49 @@ impl CertSource {
             skid_map: BTreeMap::new(),
             name_map: BTreeMap::new(),
         })
+    }
+
+    /// Adds the certificates `other` holds that this source does not, compared by content, and
+    /// returns how many were added.
+    ///
+    /// This is how certificates from several places are put together. A [`PkiEnvironment`] holds
+    /// one certificate source, because partial paths are found within a source: a path that needs a
+    /// certificate from each of two sources is found only once both are in one. Merge every store
+    /// and folder into one source rather than keeping several.
+    ///
+    /// Only certificates are taken, never `other`'s partial paths: those describe `other` alone,
+    /// and the paths that matter after a merge are the ones that cross from one set into the other.
+    /// Call [`initialize`](Self::initialize) and then
+    /// [`find_all_partial_paths`](Self::find_all_partial_paths) once everything is merged; the
+    /// partial paths this source already had stay valid but are no longer complete until then.
+    pub fn merge(&mut self, other: &CertSource) -> usize {
+        // The same certificate commonly arrives under different names from different stores, so
+        // content is what decides, unlike `push`, which compares the name as well.
+        let to_add: Vec<CertFile> = {
+            let mut held: BTreeSet<&[u8]> = self
+                .buffers_and_paths
+                .buffers
+                .iter()
+                .map(|b| b.bytes.as_slice())
+                .collect();
+            other
+                .buffers_and_paths
+                .buffers
+                .iter()
+                .filter(|b| held.insert(b.bytes.as_slice()))
+                .cloned()
+                .collect()
+        };
+        let added = to_add.len();
+        self.buffers_and_paths.buffers.extend(to_add);
+        added
+    }
+
+    /// As [`merge`](Self::merge), from a CBOR-encoded store such as a trust store provider ships.
+    /// The store's partial paths are not used.
+    pub fn merge_cbor(&mut self, cbor: &[u8]) -> Result<usize> {
+        let other = CertSource::new_from_cbor(cbor)?;
+        Ok(self.merge(&other))
     }
 
     /// Processes any buffers passed to the instance, i.e., via new_from_cbor
