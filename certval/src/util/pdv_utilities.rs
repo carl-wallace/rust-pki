@@ -48,7 +48,7 @@ use x509_cert::{
 use crate::{
     environment::pki_environment::PkiEnvironment, name_constraints_set::UID,
     path_settings::PS_MAX_PATH_LENGTH_CONSTRAINT, pdv_certificate::*, pdv_extension::*,
-    util::error::*, util::pdv_alg_oids::*, TimeOfInterest,
+    pdv_trust_anchor::PDVTrustAnchorChoice, util::error::*, util::pdv_alg_oids::*, TimeOfInterest,
 };
 
 /// `is_self_signed_with_buffer` reports whether the public key in the parsed certificate verifies the
@@ -205,6 +205,63 @@ pub fn collect_uris_from_aia_and_sia(cert: &PDVCertificate, uris: &mut Vec<Strin
                 }
             }
         }
+    }
+}
+
+/// `collect_uris_from_aia_and_sia_from_ta` accepts a trust anchor and returns a vector of unique
+/// http and https URIs retrieved from AIA and/or SIA extensions, if present.
+pub fn collect_uris_from_aia_and_sia_from_ta(cert: &PDVTrustAnchorChoice, uris: &mut Vec<String>) {
+    let aia_ext = cert.get_extension(&ID_PE_AUTHORITY_INFO_ACCESS);
+    if let Ok(Some(PDVExtension::AuthorityInfoAccessSyntax(aia))) = aia_ext {
+        for ad in &aia.0 {
+            if ID_AD_CA_ISSUERS == ad.access_method {
+                if let GeneralName::UniformResourceIdentifier(uri) = &ad.access_location {
+                    let s = uri.to_string();
+                    if !uris.contains(&s) && s.starts_with("http") {
+                        uris.push(uri.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let sia_ext = cert.get_extension(&ID_PE_SUBJECT_INFO_ACCESS);
+    if let Ok(Some(PDVExtension::SubjectInfoAccessSyntax(sia))) = sia_ext {
+        for ad in &sia.0 {
+            if ID_AD_CA_REPOSITORY == ad.access_method {
+                if let GeneralName::UniformResourceIdentifier(uri) = &ad.access_location {
+                    let s = uri.to_string();
+                    if !uris.contains(&s) && s.starts_with("http") {
+                        uris.push(uri.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `collect_uris_from_aia_and_sia_for_graph_build` accepts an array of optional certs and populates
+/// an array of strings representing unique http and https URIs from AIA or SIA extensions found in
+/// the certs.
+///
+/// The array features optional slots because buffers that don't parse when deserializing are set to
+/// None to keep the indices in sync. A start index serves to avoid re-reviewing certificates when
+/// processing URIs in a loop until no additional certificates are found.
+pub fn collect_uris_from_aia_and_sia_for_graph_build(
+    certs: &[Option<PDVCertificate>],
+    uris: &mut Vec<String>,
+    start_index: usize,
+) {
+    for c in certs.iter().skip(start_index).flatten() {
+        collect_uris_from_aia_and_sia(c, uris);
+    }
+}
+
+/// Collects the AIA and SIA URIs of `path`'s trust anchor and intermediates. The target's own are
+/// not included; `discover_paths` collects those.
+pub(crate) fn collect_uris_from_path(path: &crate::CertificationPath, uris: &mut Vec<String>) {
+    collect_uris_from_aia_and_sia_from_ta(&path.trust_anchor, uris);
+    for ca in path.intermediates.iter() {
+        collect_uris_from_aia_and_sia(ca, uris);
     }
 }
 

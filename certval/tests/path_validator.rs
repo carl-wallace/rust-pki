@@ -180,10 +180,10 @@ fn get_trust_anchors_merges_all_sources() {
     );
 }
 
-// get_intermediates and get_intermediates_by_skid gather from every registered certificate source,
-// as get_cert_by_name and get_trust_anchors do, rather than answering from the first.
+// An environment holds one certificate source, so stores are combined with `merge`, which compares
+// certificates by content: the same certificate under another name is not added twice.
 #[test]
-fn get_intermediates_merges_all_sources() {
+fn merged_sources_answer_as_one() {
     let cps = CertificationPathSettings::default();
     let source = |name: &str, der: &[u8]| {
         let mut src = CertSource::new();
@@ -191,16 +191,21 @@ fn get_intermediates_merges_all_sources() {
             bytes: der.to_vec(),
             filename: name.to_string(),
         });
-        src.initialize(&cps).unwrap();
         src
     };
     let good = include_bytes!("examples/PKITS_data_2048/certs/GoodCACert.crt");
     let path_len = include_bytes!("examples/PKITS_data_2048/certs/pathLenConstraint6CACert.crt");
 
-    let mut pe = PkiEnvironment::default();
-    pe.add_certificate_source(Box::new(source("GoodCACert.crt", good)));
-    pe.add_certificate_source(Box::new(source("pathLenConstraint6CACert.crt", path_len)));
+    let mut merged = source("GoodCACert.crt", good);
+    assert_eq!(
+        merged.merge(&source("pathLenConstraint6CACert.crt", path_len)),
+        1
+    );
+    assert_eq!(merged.merge(&source("renamed-good-ca.der", good)), 0);
+    merged.initialize(&cps).unwrap();
 
+    let mut pe = PkiEnvironment::default();
+    pe.set_certificate_source(merged);
     assert_eq!(pe.get_intermediates().unwrap().len(), 2);
     let skid = [
         0xAF, 0xBC, 0x85, 0xAE, 0xFE, 0x4C, 0xAE, 0xE1, 0x8D, 0x97, 0x23, 0x88, 0xC8, 0xA5, 0xB1,
@@ -210,6 +215,86 @@ fn get_intermediates_merges_all_sources() {
 
     // With no source, there is no answer.
     assert!(PkiEnvironment::default().get_intermediates().is_err());
+}
+
+// Every certificate source is consulted: the one set and each one added, in any number.
+#[test]
+fn set_and_added_sources_are_all_consulted() {
+    let source = |name: &str| {
+        let mut src = CertSource::new();
+        src.push(CertFile {
+            bytes: std::fs::read(format!("tests/examples/PKITS_data_2048/certs/{name}")).unwrap(),
+            filename: name.to_string(),
+        });
+        src.initialize(&CertificationPathSettings::default())
+            .unwrap();
+        src
+    };
+    let mut pe = PkiEnvironment::default();
+    pe.add_certificate_source(Box::new(source("GoodCACert.crt")));
+    pe.add_certificate_source(Box::new(source("pathLenConstraint6CACert.crt")));
+    assert_eq!(pe.get_intermediates().unwrap().len(), 2);
+    pe.set_certificate_source(source("GoodsubCACert.crt"));
+    assert_eq!(pe.get_intermediates().unwrap().len(), 3);
+    assert_eq!(pe.get_certificates().len(), 3);
+
+    // Taking the set source leaves the added ones; clearing removes them all.
+    assert_eq!(
+        pe.take_certificate_source().unwrap().get_buffers()[0].filename,
+        "GoodsubCACert.crt"
+    );
+    assert_eq!(pe.get_intermediates().unwrap().len(), 2);
+    pe.clear_certificate_sources();
+    assert!(pe.get_intermediates().is_err());
+}
+
+// A path that needs a certificate from each of two stores: Trust Anchor -> Good CA (one store) ->
+// Good subCA (the other) -> DifferentPoliciesTest4EE. Neither store's partial paths reach the target
+// alone; merged and searched once, the path is found. The PKITS certificates are RSA-signed, so
+// without the `rsa` feature no path verifies and the test has nothing to show.
+#[cfg(feature = "rsa")]
+#[test]
+fn a_path_across_two_stores_is_found_once_they_are_merged() {
+    let cps = CertificationPathSettings::default();
+    let der = |name: &str| CertFile {
+        bytes: std::fs::read(format!("tests/examples/PKITS_data_2048/certs/{name}")).unwrap(),
+        filename: name.to_string(),
+    };
+    let mut pe = PkiEnvironment::default();
+    pe.populate_5280_pki_environment();
+    let mut tas = TaSource::new();
+    tas.push(der("TrustAnchorRootCertificate.crt"));
+    tas.initialize().unwrap();
+    pe.add_trust_anchor_source(Box::new(tas));
+    let mut target =
+        PDVCertificate::try_from(der("DifferentPoliciesTest4EE.crt").bytes.as_slice()).unwrap();
+    target.parse_extensions(EXTS_OF_INTEREST);
+    let paths_with = |pe: &mut PkiEnvironment, source: CertSource| {
+        pe.set_certificate_source(source);
+        let mut paths = vec![];
+        let _ = pe.get_paths_for_target(&target, &mut paths, 0, cps.get_time_of_interest());
+        paths.len()
+    };
+    let store = |pe: &PkiEnvironment, names: &[&str]| {
+        let mut src = CertSource::new();
+        for name in names {
+            src.push(der(name));
+        }
+        src.initialize(&cps).unwrap();
+        src.find_all_partial_paths(pe, &cps);
+        src
+    };
+
+    let good_ca = store(&pe, &["GoodCACert.crt"]);
+    let good_sub_ca = store(&pe, &["GoodsubCACert.crt"]);
+    assert_eq!(paths_with(&mut pe, good_ca.clone()), 0);
+    assert_eq!(paths_with(&mut pe, good_sub_ca.clone()), 0);
+
+    let mut merged = good_ca;
+    merged.merge(&good_sub_ca);
+    merged.initialize(&cps).unwrap();
+    merged.find_all_partial_paths(&pe, &cps);
+    assert_eq!(paths_with(&mut pe, merged), 1);
 }
 
 #[test]
@@ -302,7 +387,7 @@ fn wire_certchain_works() {
 
     cert_source.initialize(&cps).unwrap();
     cert_source.find_all_partial_paths(&pe, &cps);
-    pe.add_certificate_source(Box::new(cert_source));
+    pe.set_certificate_source(cert_source);
 
     cps.set_require_ta_store(true);
     cps.set_forbid_self_signed_ee(true);

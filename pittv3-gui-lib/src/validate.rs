@@ -253,7 +253,7 @@ pub fn prepare_validation_with_crypto(
             .ok(),
         false => None,
     };
-    pe.add_certificate_source(Box::new(cert_source));
+    pe.set_certificate_source(cert_source);
 
     Ok((
         PreparedValidation {
@@ -1123,7 +1123,7 @@ pub fn validate_hackathon_zip(
         out.push(err(format!("Failed to initialize CA store: {e:?}")));
         return (reports, out);
     }
-    pe.add_certificate_source(Box::new(cert_source));
+    pe.set_certificate_source(cert_source);
 
     // trust anchors are self-signed certificates per the R5 format, so each is checked for
     // self-signed-ness (signature verifies with the certificate's own key)

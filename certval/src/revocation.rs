@@ -30,7 +30,7 @@
 //! let mut pe = PkiEnvironment::default();
 //! pe.populate_5280_pki_environment();
 //! pe.add_trust_anchor_source(Box::new(ta_source.clone()));
-//! pe.add_certificate_source(Box::new(cert_source.clone()));
+//! pe.set_certificate_source(cert_source.clone());
 //! pe.add_crl_source(Box::new(crl_source.clone()));
 //! pe.add_revocation_cache(Box::new(RevocationCache::new()));
 //!
@@ -70,6 +70,8 @@ pub mod subject_name_and_key;
 pub mod crl;
 #[cfg(feature = "revocation")]
 pub mod ocsp_client;
+#[cfg(feature = "revocation")]
+pub mod ocsp_match;
 
 #[cfg(feature = "revocation")]
 pub use crate::check_revocation::*;
@@ -85,3 +87,5 @@ pub use crate::crl::*;
 // be handed a response by its caller.
 #[cfg(feature = "revocation")]
 pub use crate::ocsp_client::*;
+#[cfg(feature = "revocation")]
+pub use crate::revocation::ocsp_match::*;

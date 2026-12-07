@@ -10,7 +10,7 @@
 //! - [`TaSource::new_from_capi`] — read-only trust anchors, typically from `ROOT`.
 //! - [`CertSource::new_from_capi`] — read-only intermediate CA certificates, typically from `CA`.
 //! - [`CapiCertStore`] — a [`CertVector`] whose `push` writes through to a CAPI store, for use as
-//!   the sink of a dynamic build (see [`fetch_to_buffer`](crate::fetch_to_buffer)).
+//!   a store a dynamic build copies what it fetches into.
 //!
 //! Every shape names its store with a [`CapiStore`], which carries both the store name and the
 //! [`CapiStoreLocation`] it lives in, so a configuration can mix locations — machine `ROOT` for
@@ -437,7 +437,9 @@ impl CertSource {
 /// certificate through to the store.
 ///
 /// This is the write-side counterpart of [`CertSource::new_from_capi`], and is what a caller hands
-/// to [`fetch_to_buffer`](crate::fetch_to_buffer) in place of a folder-backed collection.
+/// certificates to once they are fetched: a [`CertificateFetcher`](crate::CertificateFetcher) that
+/// wraps [`HttpCertificateFetcher`](crate::HttpCertificateFetcher) pushes what the inner fetch added
+/// to the pool, which is how pittv3 mirrors a dynamic build into a writable store.
 ///
 /// The store handle is not retained. Membership is tracked in a thumbprint set snapshotted when
 /// the instance is created and updated as certificates are added, and each `push` opens the store

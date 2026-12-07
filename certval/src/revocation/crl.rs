@@ -1208,7 +1208,7 @@ impl PkiEnvironment {
             }
         }
         // A certificate source can hold end-entity certificates as well as CAs; only a CA issues CRLs.
-        for source in &self.certificate_sources {
+        for source in self.all_certificate_sources() {
             for cert in source.get_certificates().unwrap_or_default() {
                 let is_ca = match cert.get_extension(&ID_CE_BASIC_CONSTRAINTS) {
                     Ok(Some(PDVExtension::BasicConstraints(bc))) => bc.ca,

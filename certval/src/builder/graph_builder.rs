@@ -18,10 +18,7 @@ use crate::builder::file_utils::ta_folder_to_vec;
 use crate::*;
 
 #[cfg(feature = "remote")]
-use crate::fetch_to_buffer;
-
-#[cfg(feature = "remote")]
-use std::fs;
+use log::info;
 
 /// `build_graph` reads certificates from the location named in the supplied
 /// [`CertificationPathSettings`], finds all possible partial certification paths among them and
@@ -139,17 +136,15 @@ pub async fn build_graph_from(
     };
 
     #[cfg(feature = "remote")]
-    let toi = cps.get_time_of_interest();
-
-    #[cfg(feature = "remote")]
     if chasing {
         let mut uris = Vec::new();
         let mut certs_count = 0;
         let mut uris_count = 0;
         let max_certs = cps.get_max_aia_sia_certs();
-
-        let lmm_file = last_modified_map_file(&download_folder);
-        let blocklist_file = uri_blocklist_file(&download_folder);
+        // Reads the last-modified map and the blocklist from the download folder once and writes them
+        // back after every fetch. Certificates from the folder are not read by the fetcher.
+        let mut fetcher =
+            HttpCertificateFetcher::with_download_folder(cps, &download_folder, false);
 
         loop {
             {
@@ -168,41 +163,12 @@ pub async fn build_graph_from(
                 );
             }
 
-            let mut blocklist = read_blocklist(&blocklist_file);
-            let mut lmm = read_last_modified_map(&lmm_file);
-            let r = fetch_to_buffer(
-                pe,
-                &uris,
-                &download_folder,
-                &mut cert_store,
-                uris_count,
-                &mut lmm,
-                &mut blocklist,
-                toi,
-                cps.get_aia_timeout(),
-                cps.get_max_aia_fetch_bytes(),
-                cps.get_uri_blocklist_ttl(),
-            )
-            .await;
-            if let Err(e) = r {
+            // A failed fetch is logged and the chase goes on with what it has.
+            if let Err(e) = fetcher
+                .fetch(pe, &uris[uris_count..], &mut cert_store)
+                .await
+            {
                 error!("URI fetching failed with {e:?}");
-            }
-            let json_lmm = serde_json::to_string(&lmm);
-            if !lmm_file.is_empty() {
-                if let Ok(json_lmm) = &json_lmm {
-                    if fs::write(&lmm_file, json_lmm).is_err() {
-                        error!("Unable to write last modified map file",);
-                    }
-                }
-            }
-
-            let json_blocklist = serde_json::to_string(&blocklist);
-            if !blocklist_file.is_empty() {
-                if let Ok(json_blocklist) = &json_blocklist {
-                    if fs::write(&blocklist_file, json_blocklist).is_err() {
-                        error!("Unable to write blocklist file");
-                    }
-                }
             }
 
             if certs_count == cert_store.num_buffers() {
@@ -219,7 +185,7 @@ pub async fn build_graph_from(
             }
             certs_count = cert_store.num_buffers();
             uris_count = uris.len();
-            error!("URI count: {uris_count}; Cert count: {certs_count}");
+            info!("URI count: {uris_count}; Cert count: {certs_count}");
         }
     }
 

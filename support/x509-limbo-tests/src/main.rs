@@ -430,7 +430,7 @@ fn evaluate_testcase(tc: &Testcase) -> TestcaseResult {
 
     // invoke the path builder to prepare a graph with all partial paths in the given infrastructure and add the source to environment
     cert_store.find_all_partial_paths(&pe, &cps);
-    pe.add_certificate_source(Box::new(cert_store.clone()));
+    pe.set_certificate_source(cert_store.clone());
 
     // A testcase that carries CRLs is one about revocation, and those CRLs are the only revocation
     // data it means to supply. Every other testcase is checked without revocation, since no status
