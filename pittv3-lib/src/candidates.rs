@@ -1,5 +1,5 @@
 //! Candidate target certificates for path building, including alternate certificates per
-//! draft-davidben-lamps-turducken-certs-00 when the `turducken` feature is enabled.
+//! draft-davidben-lamps-turducken-certs-02 when the `turducken` feature is enabled.
 //!
 //! An outer certificate carries each alternate certificate as an AlternateIssuerInfo in its embedded
 //! SCT extension. Each alternate certifies the same subject and key via a different issuer, so the
@@ -275,7 +275,7 @@ pub fn accept_referenced(
 #[cfg(feature = "turducken")]
 pub mod turducken {
     //! Rebuilds alternate certificates from an outer certificate per Sections 5, 5.1 and 5.2 of
-    //! draft-davidben-lamps-turducken-certs-00.
+    //! draft-davidben-lamps-turducken-certs-02.
 
     use alloc::{format, string::String, vec, vec::Vec};
 
@@ -293,13 +293,12 @@ pub mod turducken {
         Version,
     };
 
-    /// Placeholder for TBD3, the `alternate_issuer_info` VersionedTransType: the first value in
-    /// the Experimental Use range of the RFC 9162 VersionedTransTypes registry.
-    pub const ALTERNATE_ISSUER_INFO_TYPE: u16 = 0xE000;
+    /// The `alternate_issuer_info` VersionedTransType (Section 4.2.1).
+    pub const ALTERNATE_ISSUER_INFO_TYPE: u16 = 0x3EA8;
 
-    /// Placeholder for TBD2, id-pe-outerCertificateBinding.
+    /// id-pe-outerCertificateBinding (Section 4.3), under Google's certificateTransparency arc.
     pub const ID_PE_OUTER_CERTIFICATE_BINDING: ObjectIdentifier =
-        ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.99");
+        ObjectIdentifier::new_unwrap("1.3.6.1.4.1.11129.2.4.8");
 
     /// The most alternates processed for one outer certificate (Section 5 asks for a limit, since
     /// an unverified outer certificate can carry arbitrarily many).

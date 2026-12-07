@@ -107,9 +107,9 @@ const BUILT: &str = env!("PITTV3_BUILD_TIME");
 /// Pre-standard support compiled into this build, shown after the version and build time so the
 /// page says which kind of build it is; empty in a default build.
 #[cfg(all(feature = "turducken", feature = "certdiscovery"))]
-const BUILD_NOTE: &str = " · turducken (draft-00) · certdiscovery (draft-06)";
+const BUILD_NOTE: &str = " · turducken (draft-02) · certdiscovery (draft-06)";
 #[cfg(all(feature = "turducken", not(feature = "certdiscovery")))]
-const BUILD_NOTE: &str = " · turducken (draft-00)";
+const BUILD_NOTE: &str = " · turducken (draft-02)";
 #[cfg(all(feature = "certdiscovery", not(feature = "turducken")))]
 const BUILD_NOTE: &str = " · certdiscovery (draft-06)";
 #[cfg(not(any(feature = "turducken", feature = "certdiscovery")))]
