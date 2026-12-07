@@ -860,11 +860,20 @@ fn parse_target(
 /// Reading them up front, rather than on every pass of the dynamic building loop, is what keeps a
 /// target from being read and parsed again for each pass, and what lets a file reached by more than
 /// one input -- named on its own and inside a folder that is also named -- be validated once.
+///
+/// Each target is followed by its candidates ([`crate::candidates`]): with the `turducken` feature,
+/// the alternate certificates it carries, each a run target of its own that reports under the
+/// target's name, so a valid path through an alternate counts for the target. With the
+/// `certdiscovery` feature, the end entity certificates a target file includes by reference are
+/// targets of their own, under their own names.
 #[cfg(feature = "std")]
 #[derive(Default)]
 pub struct TargetSet {
     names: Vec<String>,
     certificates: Vec<PDVCertificate>,
+    /// For each run target, the candidate label of an alternate certificate, or `None` for a target
+    /// read from the input itself.
+    candidates: Vec<Option<String>>,
     seen: BTreeSet<String>,
 }
 
@@ -886,6 +895,52 @@ impl TargetSet {
         &self.certificates
     }
 
+    /// For each run target, the label of the alternate certificate it is, or `None` for a target
+    /// read from an input: a run's target `i` is `candidates()[i]`.
+    pub fn candidates(&self) -> &[Option<String>] {
+        &self.candidates
+    }
+
+    /// Adds `cert` under `name`, followed by the alternate certificates it carries, each under the
+    /// same name so its paths report with the target's.
+    fn push(&mut self, name: &str, cert: PDVCertificate) {
+        #[cfg(feature = "turducken")]
+        let alternates = {
+            let (alternates, notes) = crate::candidates::turducken::alternates(cert.as_bytes());
+            for note in notes {
+                info!("{name}: {note}");
+            }
+            // Located where the input was, so output keyed by the target's location (e.g., a
+            // results folder) stays with the input rather than with the alternate's label, which
+            // alternates from the same issuer share
+            let locator = cert.locator().unwrap_or(name).to_string();
+            alternates
+                .into_iter()
+                .filter_map(|alternate| match parse_cert(&alternate.der, &locator) {
+                    Ok(parsed) => Some((alternate.label, parsed)),
+                    Err(e) => {
+                        info!(
+                            "{name}: ignoring {}: it did not parse ({e:?})",
+                            alternate.label
+                        );
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+
+        self.names.push(name.to_string());
+        self.certificates.push(cert);
+        self.candidates.push(None);
+
+        #[cfg(feature = "turducken")]
+        for (label, parsed) in alternates {
+            self.names.push(name.to_string());
+            self.certificates.push(parsed);
+            self.candidates.push(Some(label));
+        }
+    }
+
     /// Adds the certificate in the file `cert_filename`. A file that cannot be read or parsed is
     /// recorded in `stats` instead, as is every target added.
     pub fn add_file(&mut self, cert_filename: &str, stats: &mut PathValidationStatsGroup) {
@@ -896,9 +951,17 @@ impl TargetSet {
         let Some(stats_for_file) = stats.get_mut(cert_filename) else {
             return;
         };
-        if let Some(cert) = read_target(cert_filename, stats_for_file) {
-            self.names.push(cert_filename.to_string());
-            self.certificates.push(cert);
+        let Some(cert) = read_target(cert_filename, stats_for_file) else {
+            return;
+        };
+        let included = crate::candidates::included_referenced(cert.as_bytes());
+        self.push(cert_filename, cert);
+
+        // Each certifies another key, so it is a target of its own rather than a candidate for the
+        // certificate including it
+        for (i, der) in included.into_iter().enumerate() {
+            let name = format!("{cert_filename} (referenced {} included)", i + 1);
+            self.add_bytes(&name, &der, stats);
         }
     }
 
@@ -919,8 +982,7 @@ impl TargetSet {
             return;
         };
         if let Some(cert) = parse_target(name, target_bytes, stats_for_target) {
-            self.names.push(name.to_string());
-            self.certificates.push(cert);
+            self.push(name, cert);
         }
     }
 
@@ -1055,6 +1117,7 @@ async fn check_path_uris(
 pub(crate) struct PathReporter<'r> {
     names: &'r [String],
     certificates: &'r [PDVCertificate],
+    candidates: &'r [Option<String>],
     stats: &'r mut PathValidationStatsGroup,
     opts: &'r ValidateOpts,
     time_of_interest: TimeOfInterest,
@@ -1075,6 +1138,7 @@ impl<'r> PathReporter<'r> {
         PathReporter {
             names: targets.names(),
             certificates: targets.certificates(),
+            candidates: targets.candidates(),
             stats,
             opts,
             time_of_interest: cps.get_time_of_interest(),
@@ -1089,10 +1153,15 @@ impl<'r> PathReporter<'r> {
         let names = self.names;
         let cert_filename = names[record.target].as_str();
         let path = record.path;
+        let candidate = self.candidates[record.target].clone();
         info!(
-            "Validated {} certificate path for {}",
+            "Validated {} certificate path for {}{}",
             (path.intermediates.len() + 2),
-            path.target.decoded().tbs_certificate().subject()
+            path.target.decoded().tbs_certificate().subject(),
+            candidate
+                .as_ref()
+                .map(|c| format!(" via {c}"))
+                .unwrap_or_default()
         );
         let duration_ms = record
             .duration
@@ -1119,7 +1188,7 @@ impl<'r> PathReporter<'r> {
                 cps: Some(record.cps),
                 duration_ms: Some(duration_ms),
                 uri_reports: self.uri_reports.as_deref(),
-                candidate: None,
+                candidate: candidate.as_deref(),
             },
         );
         // Kept for a later export, with the settings this path was actually judged under rather
@@ -1134,7 +1203,7 @@ impl<'r> PathReporter<'r> {
                 cps: record.cps.clone(),
                 cpr: record.results.clone(),
                 duration_ms,
-                candidate: None,
+                candidate: candidate.clone(),
             });
         }
 
@@ -1142,12 +1211,15 @@ impl<'r> PathReporter<'r> {
         let Some(stats) = self.stats.get_mut(cert_filename) else {
             return;
         };
-        stats.path_reports.push(PathReport::from_path_results(
-            path,
-            record.results,
-            record.outcome.as_ref().err(),
-            duration_ms,
-        ));
+        stats.path_reports.push(PathReport {
+            candidate,
+            ..PathReport::from_path_results(
+                path,
+                record.results,
+                record.outcome.as_ref().err(),
+                duration_ms,
+            )
+        });
         stats.results.push(record.results.clone());
         match record.outcome {
             Ok(_) => {
@@ -1203,6 +1275,12 @@ impl BuildObserver for PathReporter<'_> {
     }
 
     fn no_paths(&mut self, pe: &PkiEnvironment, target: usize, error: Option<&Error>) {
+        // An alternate with no paths leaves the diagnosis to the target it came from, which is run
+        // ahead of its alternates on every pass
+        if let Some(candidate) = &self.candidates[target] {
+            info!("{}: no paths found for {candidate}", self.names[target]);
+            return;
+        }
         match error {
             Some(e) => error!("Failed to find certification paths for target with error {e:?}"),
             None => info!("Failed to find any certification paths for target"),
@@ -1236,9 +1314,18 @@ impl BuildObserver for PathReporter<'_> {
             other => format!("{other:?}"),
         };
         error!("{name}: certificate rejected during path building - {reason}");
-        if let Some(stats) = self.stats.get_mut(name) {
-            stats.no_path_reason = Some((TargetStatus::Invalid, reason));
+        let Some(stats) = self.stats.get_mut(name) else {
+            return;
+        };
+        // An alternate's rejection is the target's reason only when nothing else has answered for
+        // it: no path found and no reason of its own, as for the input certificate in
+        // `candidates::get_paths_for_candidates`
+        if self.candidates[target].is_some()
+            && (0 < stats.paths_per_target || stats.no_path_reason.is_some())
+        {
+            return;
         }
+        stats.no_path_reason = Some((TargetStatus::Invalid, reason));
     }
 }
 

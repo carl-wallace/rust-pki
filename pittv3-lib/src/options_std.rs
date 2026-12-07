@@ -212,6 +212,30 @@ impl CertificateFetcher for CapiMirror<'_> {
     }
 }
 
+/// A fetcher that takes in the CA certificates that the certificates its inner fetcher fetched
+/// include by reference (draft-ietf-lamps-certdiscovery byInclusion), as the members of a fetched
+/// bundle are, so they join the pool before certval builds from it again. Adds nothing without the
+/// `certdiscovery` feature.
+#[cfg(feature = "remote")]
+struct FoldReferenced<F> {
+    inner: F,
+}
+
+#[cfg(feature = "remote")]
+impl<F: CertificateFetcher> CertificateFetcher for FoldReferenced<F> {
+    async fn fetch(
+        &mut self,
+        pe: &PkiEnvironment,
+        uris: &[String],
+        cert_source: &mut CertSource,
+    ) -> Result<()> {
+        let before = cert_source.len();
+        let r = self.inner.fetch(pe, uris, cert_source).await;
+        fold_referenced_cas(cert_source, before);
+        r
+    }
+}
+
 /// Normalizes a PEM block so its base64 body is wrapped at the 64 columns that RFC 7468 (and the
 /// strict `pem-rfc7468` decoder) requires. Some CCADB CSV exports wrap the certificate PEM at a
 /// non-standard width (e.g. 65 columns), which the strict decoder rejects; re-wrapping lets those
@@ -1367,6 +1391,14 @@ async fn generate_and_validate(
         info!("Added {added} CA certificate(s) from an InstallRoot stream named as a trust anchor input");
     }
 
+    // The CA certificates the CA inputs include by reference, as the members of a bundle are. Those
+    // a fetch brings in are folded in by `FoldReferenced` below.
+    let folded = fold_referenced_cas(&mut cert_source, 0);
+    if 0 < folded {
+        ca_folder_certs += folded;
+        info!("Added {folded} CA certificate(s) included by reference in CA certificates");
+    }
+
     // Prepared here, before any target is tried, because certval's dynamic building loop uses the
     // pool as it finds it on its first pass. Parses the whole pool, or nothing for a graph that came
     // out of memory, which arrives parsed and indexed. `initialize` would find nothing to parse and
@@ -1375,7 +1407,8 @@ async fn generate_and_validate(
     // here, where the graph is held, instead of leaving it to a return value in another crate.
     //TODO refactor to make TaSource.tas and CertSource.certs RefCells with on demand parsing
     //instead of holding all certs parsed all the time?
-    let pool_ready = match graph_already_parsed {
+    // A graph out of memory is parsed already, unless certificates were folded into it just now
+    let pool_ready = match graph_already_parsed && 0 == folded {
         true => true,
         false => match cert_source.initialize(&cps) {
             Ok(()) => true,
@@ -1467,12 +1500,13 @@ async fn generate_and_validate(
                     !args.use_downloaded_cas,
                 );
                 #[cfg(all(windows, feature = "capi"))]
-                let mut fetcher = CapiMirror {
+                let fetcher = CapiMirror {
                     inner: http,
                     sink: capi_sink.as_mut(),
                 };
                 #[cfg(not(all(windows, feature = "capi")))]
-                let mut fetcher = http;
+                let fetcher = http;
+                let mut fetcher = FoldReferenced { inner: fetcher };
 
                 let summary = bav
                     .run(
@@ -1684,4 +1718,24 @@ async fn generate_and_validate(
         });
     }
     report
+}
+
+/// Pushes onto `cert_source` the CA certificates its certificates from index `from` on include by
+/// reference (draft-ietf-lamps-certdiscovery byInclusion), as the members of a certs-only PKCS #7
+/// message are taken in, returning how many were added. Adds nothing without the `certdiscovery`
+/// feature.
+fn fold_referenced_cas(cert_source: &mut CertSource, from: usize) -> usize {
+    let before = cert_source.len();
+    for cf in cert_source.get_buffers().into_iter().skip(from) {
+        for der in crate::candidates::fold_referenced(vec![cf.bytes])
+            .into_iter()
+            .skip(1)
+        {
+            cert_source.push(CertFile {
+                filename: format!("{} (referenced)", cf.filename),
+                bytes: der,
+            });
+        }
+    }
+    cert_source.len() - before
 }
