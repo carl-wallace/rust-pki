@@ -1042,6 +1042,28 @@ async fn check_path_uris(
             blocklist: &[],
         };
         let report = check_uris_in_cert(pe, cps, &fetcher, der, issuer, opts).await;
+        // Logged as well as kept: the rows otherwise reach only the GUI's table or a results folder,
+        // and a log sent with a problem report should show what the table showed.
+        for result in &report.results {
+            match &result.detail {
+                Some(detail) => info!(
+                    "URI check for {}: {} [{}] {} in {} ms: {detail}",
+                    report.target.subject,
+                    result.uri,
+                    result.extension.label(),
+                    result.status.label(),
+                    result.timing_ms,
+                ),
+                None => info!(
+                    "URI check for {}: {} [{}] {} in {} ms",
+                    report.target.subject,
+                    result.uri,
+                    result.extension.label(),
+                    result.status.label(),
+                    result.timing_ms,
+                ),
+            }
+        }
         reports.insert(der.clone(), report);
     }
 }

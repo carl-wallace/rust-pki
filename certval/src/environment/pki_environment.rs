@@ -653,7 +653,9 @@ impl PkiEnvironment {
     /// and each builds paths among its own certificates only: partial paths are found within a
     /// source, so certificates that should be considered together belong in one. Combine stores and
     /// folders of intermediates with [`CertSource::merge`] or [`CertSource::merge_cbor`], then run
-    /// [`CertSource::initialize`] and [`CertSource::find_all_partial_paths`] over the result.
+    /// [`CertSource::initialize`] and [`CertSource::find_all_partial_paths`] over the result, or
+    /// [`CertSource::expand_partial_paths`] when merging into a source whose partial paths were
+    /// already found against the same trust anchors.
     ///
     /// Dynamic building (`BuildAndValidate::run` with a fetcher that fetches, which needs `std`) adds
     /// what it fetches to this source, so it needs this source set and no other: with sources also

@@ -6,6 +6,19 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 and are retained as history. None was published to crates.io. For what the crate does now,
 see the most recent entry.*
 
+## [0.2.0-rc.6]
+
+### Added
+- `CertSource` tracks through what index its partial paths are complete, and
+  `expand_partial_paths` finds only the paths that certificates appended since then make possible,
+  checking signatures on the new links alone. `find_all_partial_paths` is refactored onto the same
+  helpers and its output is unchanged.
+
+### Changed
+- `BuildAndValidate::run` expands partial paths after each pass's fetches.
+- "Not usable" is logged only for an OCSP response that leaves the status undetermined, not for a
+  verified "revoked" response.
+
 ## [0.2.0-rc.5]
 
 ### Added

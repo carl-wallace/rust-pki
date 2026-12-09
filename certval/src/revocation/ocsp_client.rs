@@ -1011,10 +1011,14 @@ pub(crate) async fn check_revocation_ocsp(
         for aia in ocsp_aias {
             let outcome =
                 send_ocsp_request(pe, cps, aia.as_str(), target_cert, issuer, cpr, pos).await;
-            if let Err(e) = &outcome {
+            target_status = status_settled_by(&outcome);
+            // A revoked answer arrives as an error too, but it settles the status; only an error
+            // that leaves the status undetermined means the response could not be used.
+            if let (Err(e), PathValidationStatus::RevocationStatusNotDetermined) =
+                (&outcome, target_status)
+            {
                 debug!("OCSP response from {} was not usable: {e}", aia.as_str());
             }
-            target_status = status_settled_by(&outcome);
             if target_status != PathValidationStatus::RevocationStatusNotDetermined {
                 info!(
                         "Determined revocation status ({}) using OCSP for certificate issued to {} via {}",

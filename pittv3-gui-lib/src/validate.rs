@@ -190,6 +190,7 @@ pub fn prepare_validation_with_crypto(
         ta_store,
         mut cert_source,
         uploaded,
+        anchors_uploaded,
     } = assemble(store, tas, cas, cps, crypto, &mut out)?;
 
     // --- prepare the environment ---
@@ -234,10 +235,14 @@ pub fn prepare_validation_with_crypto(
     // and consulted when a path is built. See validate_target.
     let ocsp = OcspResponses::new();
     // The baked store ships with precomputed partial paths, so discovery runs only when uploads
-    // change the merged set. It rebuilds the whole merged pool's paths — but ONCE, cached by the
-    // caller across runs. The TA source must be registered first (discovery consults it).
-    if uploaded {
+    // change the merged set: over the whole merged pool when anchors were uploaded, since partial
+    // paths start at the anchors, and only through the additions when certificates alone were.
+    // Either way ONCE, cached by the caller across runs. The TA source must be registered first
+    // (discovery consults it).
+    if anchors_uploaded {
         cert_source.find_all_partial_paths(&pe, cps);
+    } else if uploaded {
+        cert_source.expand_partial_paths(&pe, cps);
     }
     // Before the source is registered, because registering moves it -- the same reason the anchor
     // rows are read before `add_trust_anchor_source` above. Deliberately *not*
@@ -287,6 +292,9 @@ struct Assembled {
     /// paths already discovered, so the search runs again only when an upload has changed the
     /// merged pool.
     uploaded: bool,
+    /// Whether trust anchors were among the uploads. The partial paths start at the anchors, so
+    /// new anchors mean finding them all again; certificates alone extend them.
+    anchors_uploaded: bool,
 }
 
 /// Builds the sources from a baked store and any uploads, appending a note per input it could not
@@ -485,6 +493,7 @@ fn assemble(
         // From what was added rather than what was offered: an upload that would not parse changes
         // nothing, and rediscovering the whole pool's partial paths for it is wasted work.
         uploaded: uploaded_tas + uploaded_cas > 0,
+        anchors_uploaded: uploaded_tas > 0,
     })
 }
 
@@ -529,6 +538,7 @@ pub fn inspect(
         ta_store,
         mut cert_source,
         uploaded,
+        anchors_uploaded,
     } = assemble(store, tas, cas, cps, &[], &mut out)?;
 
     // Before the anchors are registered, because registering moves them and the rows are a method
@@ -539,10 +549,13 @@ pub fn inspect(
     let anchor_source = ta_store.clone();
     pe.add_trust_anchor_source(Box::new(ta_store));
 
-    // A baked store ships with its partial paths already discovered; an upload changes the merged
-    // pool, so they are discovered again over the whole of it.
-    if uploaded {
+    // A baked store ships with its partial paths already discovered. Uploaded anchors mean
+    // discovering them again over the whole merged pool, since partial paths start at the
+    // anchors; uploaded certificates alone extend them with the paths through the additions.
+    if anchors_uploaded {
         cert_source.find_all_partial_paths(&pe, cps);
+    } else if uploaded {
+        cert_source.expand_partial_paths(&pe, cps);
     }
 
     let certs = cert_source.cert_rows();

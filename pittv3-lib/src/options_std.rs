@@ -478,14 +478,16 @@ pub fn assemble_for_diagnostics(
     }
     #[cfg(feature = "webpki")]
     let ta_store_added = ta_store_added || args.webpki_tas;
-    // Rediscovered when either half changed: the paths a store was serialized with describe the
-    // material it was serialized from, and merging anchors or certificates makes it a different
-    // pool.
-    // Also when no store was named: a pool built entirely from folders carries no paths of its own,
-    // so the only ones it will ever have are the ones found here.
-    if ta_store_added || added_cas > 0 || args.cbor.is_none() {
+    // Found again, over everything, when anchors were supplied: the paths a store was serialized
+    // with start at the anchors it was serialized with. Also when no store was named: a pool built
+    // entirely from folders carries no paths of its own, so the only ones it will ever have are the
+    // ones found here. When only certificates were merged into a store, its paths are extended with
+    // those through the additions.
+    if ta_store_added || args.cbor.is_none() {
         cert_source.clear_paths();
         cert_source.find_all_partial_paths(&pe, &cps);
+    } else if added_cas > 0 {
+        cert_source.expand_partial_paths(&pe, &cps);
     }
 
     Ok(Assembled {
