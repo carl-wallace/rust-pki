@@ -114,8 +114,15 @@ async fn fetches_the_missing_intermediate_and_validates() {
     let mut pe = environment_with(CertSource::new());
     let mut fetcher = serving_the_intermediate();
 
-    let found =
-        build_and_validate(&mut pe, &cps, &target(), StopAt::FirstValid, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert!(
         found.is_valid(),
@@ -125,7 +132,7 @@ async fn fetches_the_missing_intermediate_and_validates() {
     assert_eq!(found.valid_path().unwrap().path.intermediates.len(), 1);
     assert_eq!(fetcher.requested, vec![CA_ISSUERS_URI.to_string()]);
     assert_eq!(
-        found.summary,
+        found.summary.unwrap(),
         DynamicBuildSummary {
             attempts: 2,
             uris_requested: 1,
@@ -151,13 +158,21 @@ async fn exhausted_keeps_fetching_after_a_valid_path() {
     let mut pe = environment_with(pool_of(&environment(), &cps, CA));
     let mut fetcher = serving_the_intermediate();
 
-    let found = build_and_validate(&mut pe, &cps, &target(), StopAt::Exhausted, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::Exhausted,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert!(found.is_valid());
     assert_eq!(found.tried.len(), 1);
     assert_eq!(fetcher.requested, vec![CA_ISSUERS_URI.to_string()]);
-    assert_eq!(found.summary.attempts, 1);
-    assert_eq!(found.summary.stop, DynamicBuildStop::NothingAdded);
+    assert_eq!(found.summary.unwrap().attempts, 1);
+    assert_eq!(found.summary.unwrap().stop, DynamicBuildStop::NothingAdded);
 }
 
 #[tokio::test]
@@ -166,13 +181,20 @@ async fn stops_when_a_fetch_adds_nothing() {
     let mut pe = environment_with(CertSource::new());
     let mut fetcher = StubFetcher::default();
 
-    let found =
-        build_and_validate(&mut pe, &cps, &target(), StopAt::FirstValid, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert!(!found.is_valid());
     assert!(found.tried.is_empty());
-    assert_eq!(found.summary.attempts, 1);
-    assert_eq!(found.summary.stop, DynamicBuildStop::NothingAdded);
+    assert_eq!(found.summary.unwrap().attempts, 1);
+    assert_eq!(found.summary.unwrap().stop, DynamicBuildStop::NothingAdded);
     assert_eq!(fetcher.requested, vec![CA_ISSUERS_URI.to_string()]);
 }
 
@@ -185,12 +207,19 @@ async fn stops_on_a_failed_fetch() {
         ..serving_the_intermediate()
     };
 
-    let found =
-        build_and_validate(&mut pe, &cps, &target(), StopAt::FirstValid, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert!(!found.is_valid());
     assert_eq!(
-        found.summary.stop,
+        found.summary.unwrap().stop,
         DynamicBuildStop::FetchFailed(Error::Unrecognized)
     );
 }
@@ -208,14 +237,21 @@ async fn a_fetch_that_fails_after_adding_leaves_the_pool_parsed_and_searched() {
         ..serving_the_intermediate()
     };
 
-    let found =
-        build_and_validate(&mut pe, &cps, &target(), StopAt::FirstValid, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert_eq!(
-        found.summary.stop,
+        found.summary.unwrap().stop,
         DynamicBuildStop::FetchFailed(Error::Unrecognized)
     );
-    assert_eq!(found.summary.certificates_added, 1);
+    assert_eq!(found.summary.unwrap().certificates_added, 1);
     let cert_source = pe.take_certificate_source().unwrap();
     assert_eq!(cert_source.num_certs(), 1);
     let pe = environment_with(cert_source);
@@ -231,13 +267,20 @@ async fn settles_without_fetching_when_the_pool_already_has_the_path() {
     let mut pe = environment_with(pool_of(&environment(), &cps, CA));
     let mut fetcher = serving_the_intermediate();
 
-    let found =
-        build_and_validate(&mut pe, &cps, &target(), StopAt::FirstValid, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert!(found.is_valid());
     assert!(fetcher.requested.is_empty());
-    assert_eq!(found.summary.attempts, 1);
-    assert_eq!(found.summary.stop, DynamicBuildStop::Definitive);
+    assert_eq!(found.summary.unwrap().attempts, 1);
+    assert_eq!(found.summary.unwrap().stop, DynamicBuildStop::Definitive);
 }
 
 #[tokio::test]
@@ -249,8 +292,15 @@ async fn a_target_rejected_while_building_is_settled() {
     let mut pe = environment_with(CertSource::new());
     let mut fetcher = serving_the_intermediate();
 
-    let found =
-        build_and_validate(&mut pe, &cps, &target(), StopAt::FirstValid, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert!(matches!(
         found.target_rejected,
@@ -258,7 +308,7 @@ async fn a_target_rejected_while_building_is_settled() {
     ));
     assert!(found.tried.is_empty());
     assert!(fetcher.requested.is_empty());
-    assert_eq!(found.summary.stop, DynamicBuildStop::Definitive);
+    assert_eq!(found.summary.unwrap().stop, DynamicBuildStop::Definitive);
 }
 
 #[tokio::test]
@@ -620,4 +670,117 @@ fn stapled_revocation_data_ignores_what_it_cannot_read() {
         TimeOfInterest::default(),
     );
     assert!(stapled.is_empty());
+}
+
+// `build_and_validate` hands every path to the caller's stapler before validating it, as
+// `the_stapler_is_applied_before_validation` shows for `run_local`. Revocation checking is off in
+// these settings, so the marker is carried, not read.
+#[tokio::test]
+async fn build_and_validate_staples_each_path_it_validates() {
+    let cps = settings();
+    let mut pe = environment_with(CertSource::new());
+    let mut fetcher = serving_the_intermediate();
+    let mut stapler = MarkingStapler::default();
+
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut stapler,
+        &mut fetcher,
+    )
+    .await;
+
+    assert!(found.is_valid());
+    assert_eq!(found.tried.len(), stapler.calls);
+    for tried in &found.tried {
+        assert_eq!(tried.path.crls.last().unwrap().as_deref(), Some(MARKER));
+    }
+}
+
+// `build_and_validate_local` reaches the same verdict as `build_and_validate` over a pool that
+// already holds the path, without a summary, since it makes one pass and fetches nothing.
+#[tokio::test]
+async fn the_local_shortcut_agrees_with_the_async_one() {
+    let cps = settings();
+    let pe = environment_with(pool_of(&environment(), &cps, CA));
+    let local = build_and_validate_local(&pe, &cps, &target(), StopAt::FirstValid, &mut NoStapler);
+
+    let mut pe_async = environment_with(pool_of(&environment(), &cps, CA));
+    let by_async = build_and_validate(
+        &mut pe_async,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut NoFetcher,
+    )
+    .await;
+
+    assert!(local.is_valid());
+    assert_eq!(local.tried.len(), by_async.tried.len());
+    assert_eq!(
+        local.valid_path().unwrap().path.intermediates.len(),
+        by_async.valid_path().unwrap().path.intermediates.len()
+    );
+    assert!(local.summary.is_none());
+    assert!(by_async.summary.is_some());
+    assert!(local.target_rejected.is_none() && local.no_paths.is_none());
+}
+
+// The local shortcut staples each path before validating it, and reports a target building
+// rejects as the async one does.
+#[test]
+fn the_local_shortcut_staples_and_reports_a_rejected_target() {
+    let cps = settings();
+    let pe = environment_with(pool_of(&environment(), &cps, CA));
+    let mut stapler = MarkingStapler::default();
+    let found = build_and_validate_local(&pe, &cps, &target(), StopAt::FirstValid, &mut stapler);
+    assert!(found.is_valid());
+    assert_eq!(found.tried.len(), stapler.calls);
+    for tried in &found.tried {
+        assert_eq!(tried.path.crls.last().unwrap().as_deref(), Some(MARKER));
+    }
+
+    let mut expired = settings();
+    expired.set_time_of_interest(TimeOfInterest::from_unix_secs(1700000000).unwrap());
+    let found =
+        build_and_validate_local(&pe, &expired, &target(), StopAt::FirstValid, &mut NoStapler);
+    assert!(matches!(
+        found.target_rejected,
+        Some(Error::PathValidation(_))
+    ));
+    assert!(found.tried.is_empty() && found.no_paths.is_none());
+}
+
+// With no certificate source registered, the builder says why it found no path, and both
+// shortcuts carry the reason in `no_paths`. With a source that simply holds nothing useful, there
+// is no reason to carry: no path, and `no_paths` is `None`.
+#[tokio::test]
+async fn no_paths_carries_the_builders_reason() {
+    let cps = settings();
+
+    let pe = environment();
+    let local = build_and_validate_local(&pe, &cps, &target(), StopAt::FirstValid, &mut NoStapler);
+    assert!(local.tried.is_empty() && local.target_rejected.is_none());
+    assert!(local.no_paths.is_some(), "no reason given for no paths");
+
+    let mut pe = environment();
+    let by_async = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut NoFetcher,
+    )
+    .await;
+    assert!(by_async.tried.is_empty());
+    assert_eq!(by_async.no_paths, local.no_paths);
+
+    let pe = environment_with(pool_of(&environment(), &cps, TA));
+    let found = build_and_validate_local(&pe, &cps, &target(), StopAt::FirstValid, &mut NoStapler);
+    assert!(found.tried.is_empty() && found.target_rejected.is_none());
+    assert_eq!(found.no_paths, None);
 }

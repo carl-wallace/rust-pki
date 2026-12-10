@@ -611,6 +611,14 @@ pub struct CertSource {
 
     /// Maps certificate subject names to keys in the `certs` field.
     name_map: BTreeMap<String, Vec<usize>>,
+
+    /// How many certificates, counted from the start of the pool, the partial paths are complete
+    /// for. Certificates at this index and above were appended since the partial paths were last
+    /// found, and [`expand_partial_paths`](Self::expand_partial_paths) finds the paths they add.
+    /// Zero means no partial paths have been found. Not serialized: a store's partial paths cover
+    /// every certificate it carries, so [`new_from_cbor`](Self::new_from_cbor) sets it to the
+    /// store's length.
+    paths_complete_up_to: usize,
 }
 
 impl Default for CertSource {
@@ -651,6 +659,7 @@ impl CertSource {
             buffers_and_paths: BuffersAndPaths::default(),
             skid_map: BTreeMap::new(),
             name_map: BTreeMap::new(),
+            paths_complete_up_to: 0,
         }
     }
 
@@ -658,6 +667,7 @@ impl CertSource {
     #[cfg(feature = "std")]
     pub fn clear_paths(&mut self) {
         self.buffers_and_paths.partial_paths.clear();
+        self.paths_complete_up_to = 0;
     }
 
     /// Create new instance from CBOR
@@ -673,12 +683,14 @@ impl CertSource {
             }
         };
         validate_partial_path_indices(&buffers_and_paths)?;
+        let paths_complete_up_to = buffers_and_paths.buffers.len();
         Ok(Self {
             certs: Vec::new(),
             unusable: Vec::new(),
             buffers_and_paths,
             skid_map: BTreeMap::new(),
             name_map: BTreeMap::new(),
+            paths_complete_up_to,
         })
     }
 
@@ -692,12 +704,16 @@ impl CertSource {
     ///
     /// Only certificates are taken, never `other`'s partial paths: those describe `other` alone,
     /// and the paths that matter after a merge are the ones that cross from one set into the other.
-    /// Call [`initialize`](Self::initialize) and then
-    /// [`find_all_partial_paths`](Self::find_all_partial_paths) once everything is merged; the
-    /// partial paths this source already had stay valid but are no longer complete until then.
+    /// Once everything is merged, call [`initialize`](Self::initialize) and then
+    /// [`expand_partial_paths`](Self::expand_partial_paths), which keeps the partial paths this
+    /// source already had and adds those through the merged certificates; until then the existing
+    /// ones stay valid but are not complete. When the trust anchors registered on the environment
+    /// changed as well, call [`find_all_partial_paths`](Self::find_all_partial_paths) instead:
+    /// partial paths start at the anchors.
     pub fn merge(&mut self, other: &CertSource) -> usize {
-        // The same certificate commonly arrives under different names from different stores, so
-        // content is what decides, unlike `push`, which compares the name as well.
+        // Compared by content, as `push` compares, since the same certificate commonly arrives
+        // under different names from different stores; through a set here, rather than the scan
+        // `push` makes for each certificate.
         let to_add: Vec<CertFile> = {
             let mut held: BTreeSet<&[u8]> = self
                 .buffers_and_paths
@@ -1255,12 +1271,118 @@ impl CertSource {
 
     /// find_all_partial_paths is a slow recursive builder intended for offline use prior to
     /// serializing a set of partial paths.
+    ///
+    /// It finds every partial path over the whole pool, from the trust anchors registered on `pe`,
+    /// replacing any the source had. After certificates are appended to a source whose partial
+    /// paths were found against the same anchors,
+    /// [`expand_partial_paths`](Self::expand_partial_paths) finds only the paths they add.
     pub fn find_all_partial_paths(&mut self, pe: &PkiEnvironment, cps: &CertificationPathSettings) {
         let partial_paths = &mut self.buffers_and_paths.partial_paths;
 
         partial_paths.clear();
 
         self.find_all_partial_paths_internal(pe, cps, 0);
+        self.paths_complete_up_to = self.certs.len();
+    }
+
+    /// Finds the partial paths that certificates appended since the partial paths were last found
+    /// make possible, and adds them, leaving the existing ones as they are.
+    ///
+    /// The result holds the same chains, for each length and each issuer key, that
+    /// [`find_all_partial_paths`](Self::find_all_partial_paths) would find over the same
+    /// certificates, at a fraction of the cost: only paths that include an appended certificate are
+    /// tried, so only their edges have signatures verified. Within one length, new paths follow the
+    /// existing ones, so the order among paths of equal length reflects when certificates were
+    /// added, as it reflects the order they were pushed in for a full build. Append with
+    /// [`CertVector::push`], [`merge`](Self::merge) or [`merge_cbor`](Self::merge_cbor), call
+    /// [`initialize`](Self::initialize), then call this. Appending a certificate the pool already
+    /// holds adds nothing, and this then does nothing.
+    ///
+    /// Existing paths are not revisited. They were found under the time of interest in force then,
+    /// so a path through a certificate that has since expired is kept, and is refused when a path
+    /// through it is validated, as for the paths a store was serialized with. After the trust
+    /// anchors registered on `pe` change, call [`clear_paths`](Self::clear_paths) first: partial
+    /// paths start at the anchors, and this cannot see that they changed. With no partial paths
+    /// found yet, this finds all of them.
+    pub fn expand_partial_paths(&mut self, pe: &PkiEnvironment, cps: &CertificationPathSettings) {
+        let start = self.paths_complete_up_to;
+        let end = self.certs.len();
+        if 0 == start {
+            self.find_all_partial_paths(pe, cps);
+            return;
+        }
+        if start >= end {
+            return;
+        }
+
+        // Rows hold paths of one more CA certificate each, up to the full builder's limit.
+        let max_rows = usize::from(PS_MAX_PATH_LENGTH_CONSTRAINT - 1);
+        let mut row = 0;
+        while row < max_rows {
+            // A path is new exactly when it includes an appended certificate, so a new path is
+            // either a new certificate on any prefix or any certificate on a new prefix. An old
+            // certificate on an old prefix was already decided when the paths were last found.
+            let mut additions: BTreeMap<String, Vec<Vec<usize>>> = BTreeMap::new();
+            if 0 == row {
+                for (index, cert) in self.certs.iter().enumerate().skip(start) {
+                    if let Some(cert) = cert {
+                        if self.issued_by_trust_anchor(pe, cert) {
+                            add_partial_path(&mut additions, hex_skid_from_cert(cert), vec![index]);
+                        }
+                    }
+                }
+            } else {
+                let previous = &self.buffers_and_paths.partial_paths[row - 1];
+                for (index, cert) in self.certs.iter().enumerate() {
+                    let Some(cert) = cert else { continue };
+                    let Ok(defer_cert) = DeferDecodeSigned::from_der(cert.as_bytes()) else {
+                        continue;
+                    };
+                    let appended = index >= start;
+                    for key in self.find_prospective_issuers(cert) {
+                        let Some(prefixes) = previous.get(&key) else {
+                            continue;
+                        };
+                        for prefix in prefixes {
+                            if !appended && !prefix.iter().any(|i| *i >= start) {
+                                continue;
+                            }
+                            if self.extends_partial_path(pe, cps, cert, &defer_cert, prefix) {
+                                let mut path = prefix.clone();
+                                path.push(index);
+                                add_partial_path(&mut additions, hex_skid_from_cert(cert), path);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let rows = self.buffers_and_paths.partial_paths.len();
+            if additions.is_empty() {
+                // A row that does not exist and gained nothing ends the search, as it does for the
+                // full builder. An existing row that gained nothing may still lead to new paths in
+                // the next, through an appended certificate extending one of its paths.
+                if row >= rows {
+                    break;
+                }
+            } else {
+                if row == rows {
+                    self.buffers_and_paths.partial_paths.push(BTreeMap::new());
+                }
+                for (key, paths) in additions {
+                    let entry = self.buffers_and_paths.partial_paths[row]
+                        .entry(key)
+                        .or_default();
+                    for path in paths {
+                        if !entry.contains(&path) {
+                            entry.push(path);
+                        }
+                    }
+                }
+            }
+            row += 1;
+        }
+        self.paths_complete_up_to = end;
     }
 
     /// Returns the buffer at a given index, or `None` when the index is out of range.
@@ -1622,43 +1744,12 @@ impl CertSource {
             if let Some(cur_cert) = cur_cert {
                 let cur_cert_hex_skid = hex_skid_from_cert(cur_cert);
                 if 0 == pass {
-                    let ta = pe.get_trust_anchor_for_target(cur_cert);
-                    if let Ok(ta) = ta {
-                        // RFC 5914 TAs do not necessary have to have a name, if this is one of those, ignore it
-                        let ta_name = get_trust_anchor_name(ta.decoded());
-                        if let Ok(ta_name) = ta_name {
-                            if compare_names(cur_cert.decoded().tbs_certificate().issuer(), ta_name)
-                            {
-                                let defer_cert = DeferDecodeSigned::from_der(cur_cert.as_bytes());
-                                if let Ok(defer_cert) = defer_cert {
-                                    let spki =
-                                        get_subject_public_key_info_from_trust_anchor(ta.decoded());
-                                    let r = pe.verify_signature_message(
-                                        pe,
-                                        &defer_cert.tbs_field,
-                                        cur_cert.decoded().signature(),
-                                        cur_cert.decoded().tbs_certificate().signature(),
-                                        spki,
-                                    );
-                                    if let Ok(_r) = r {
-                                        let new_path = vec![cur_cert_index];
-                                        if new_additions.contains_key(&cur_cert_hex_skid) {
-                                            if !new_additions[&cur_cert_hex_skid]
-                                                .contains(&new_path)
-                                            {
-                                                let mut v =
-                                                    new_additions[&cur_cert_hex_skid].clone();
-                                                v.push(new_path);
-                                                new_additions.insert(cur_cert_hex_skid.clone(), v);
-                                            }
-                                        } else {
-                                            new_additions
-                                                .insert(cur_cert_hex_skid.clone(), vec![new_path]);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if self.issued_by_trust_anchor(pe, cur_cert) {
+                        add_partial_path(
+                            &mut new_additions,
+                            cur_cert_hex_skid,
+                            vec![cur_cert_index],
+                        );
                     }
                 } else {
                     let defer_cert = DeferDecodeSigned::from_der(cur_cert.as_bytes());
@@ -1669,71 +1760,24 @@ impl CertSource {
                         // get list of SKIDs for possible issuers (based on AKID and name lookups)
                         let prospective_issuers = self.find_prospective_issuers(cur_cert);
                         for k in prospective_issuers {
-                            //log_message(&PeLogLevels::PeDebug, format!("LAST ROW FOR PASS #{} {:?}", pass, last_row.keys()).as_str());
                             if !last_row.contains_key(&k) {
                                 continue;
                             }
-                            let prospective_paths = &last_row[&k];
-                            for prospective_path in prospective_paths {
-                                if let Some(Some(prospective_ca_cert)) =
-                                    prospective_path.last().and_then(|i| self.certs.get(*i))
-                                {
-                                    // A partial path whose path length constraint is exhausted is
-                                    // not extended, the elimination RFC 4158 section 3.5.7 describes.
-                                    // That includes a self-issued next certificate, which RFC 5280
-                                    // would not count, so such a path is not built (PKITS 4.6.15 and
-                                    // 4.6.17); validating a supplied chain still accepts it.
-                                    if 0 == self.get_operative_path_len_constraint(prospective_path)
-                                    {
-                                        continue;
-                                    }
-
-                                    // should path settings be used more generally than time of interest?
-                                    // Not doing that at present because policy and name constraints
-                                    // are more variable than use of current time as time of interest
-                                    if compare_names(
-                                        cur_cert.decoded().tbs_certificate().issuer(),
-                                        prospective_ca_cert.decoded().tbs_certificate().subject(),
-                                    ) && self.check_names_in_partial_path(prospective_path)
-                                        && self
-                                            .check_validity_in_partial_path(prospective_path, cps)
-                                    {
-                                        let r = pe.verify_signature_message(
-                                            pe,
-                                            &defer_cert.tbs_field,
-                                            cur_cert.decoded().signature(),
-                                            cur_cert.decoded().tbs_certificate().signature(),
-                                            prospective_ca_cert
-                                                .as_ref()
-                                                .tbs_certificate()
-                                                .subject_public_key_info(),
-                                        );
-                                        if let Ok(_r) = r {
-                                            if !self.pub_key_in_path(cur_cert, prospective_path) {
-                                                let mut new_path = prospective_path.clone();
-                                                new_path.push(cur_cert_index);
-                                                if new_additions
-                                                    .contains_key(&cur_cert_hex_skid.clone())
-                                                {
-                                                    if !new_additions[&cur_cert_hex_skid]
-                                                        .contains(&new_path)
-                                                    {
-                                                        let mut v = new_additions
-                                                            [&cur_cert_hex_skid]
-                                                            .clone();
-                                                        v.push(new_path);
-                                                        new_additions
-                                                            .insert(cur_cert_hex_skid.clone(), v);
-                                                    }
-                                                } else {
-                                                    new_additions.insert(
-                                                        cur_cert_hex_skid.clone(),
-                                                        vec![new_path],
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    } // end compare_names
+                            for prospective_path in &last_row[&k] {
+                                if self.extends_partial_path(
+                                    pe,
+                                    cps,
+                                    cur_cert,
+                                    &defer_cert,
+                                    prospective_path,
+                                ) {
+                                    let mut new_path = prospective_path.clone();
+                                    new_path.push(cur_cert_index);
+                                    add_partial_path(
+                                        &mut new_additions,
+                                        cur_cert_hex_skid.clone(),
+                                        new_path,
+                                    );
                                 }
                             }
                         }
@@ -1742,13 +1786,97 @@ impl CertSource {
             } // end if let Some(cur_cert) = cur_cert {
         }
         if !new_additions.is_empty() {
-            // error!("NEW ADDITIONS FOR PASS #{}: {:?}", pass, new_additions);
             self.buffers_and_paths.partial_paths.push(new_additions);
             // 13 because the number of passes does not count TA or target
             if (PS_MAX_PATH_LENGTH_CONSTRAINT - 2) > pass {
                 self.find_all_partial_paths_internal(pe, cps, pass + 1);
             }
         }
+    }
+
+    /// Whether `cert` is issued by one of the trust anchors registered on `pe`: its issuer is the
+    /// anchor's name and its signature verifies with the anchor's key. The first row of the partial
+    /// paths holds the certificates for which this is true.
+    fn issued_by_trust_anchor(&self, pe: &PkiEnvironment, cert: &PDVCertificate) -> bool {
+        let Ok(ta) = pe.get_trust_anchor_for_target(cert) else {
+            return false;
+        };
+        // RFC 5914 TAs do not necessary have to have a name, if this is one of those, ignore it
+        let Ok(ta_name) = get_trust_anchor_name(ta.decoded()) else {
+            return false;
+        };
+        if !compare_names(cert.decoded().tbs_certificate().issuer(), ta_name) {
+            return false;
+        }
+        let Ok(defer_cert) = DeferDecodeSigned::from_der(cert.as_bytes()) else {
+            return false;
+        };
+        let spki = get_subject_public_key_info_from_trust_anchor(ta.decoded());
+        pe.verify_signature_message(
+            pe,
+            &defer_cert.tbs_field,
+            cert.decoded().signature(),
+            cert.decoded().tbs_certificate().signature(),
+            spki,
+        )
+        .is_ok()
+    }
+
+    /// Whether `cert` extends the partial path `prefix`: the path's length constraint is not
+    /// exhausted, `cert` names the path's last certificate as its issuer, the names and validity
+    /// along the path hold, `cert`'s signature verifies with that certificate's key, and `cert`'s
+    /// key does not already appear on the path.
+    fn extends_partial_path(
+        &self,
+        pe: &PkiEnvironment,
+        cps: &CertificationPathSettings,
+        cert: &PDVCertificate,
+        defer_cert: &DeferDecodeSigned,
+        prefix: &[usize],
+    ) -> bool {
+        let Some(Some(issuer)) = prefix.last().and_then(|i| self.certs.get(*i)) else {
+            return false;
+        };
+        // A partial path whose path length constraint is exhausted is not extended, the
+        // elimination RFC 4158 section 3.5.7 describes. That includes a self-issued next
+        // certificate, which RFC 5280 would not count, so such a path is not built (PKITS 4.6.15
+        // and 4.6.17); validating a supplied chain still accepts it.
+        if 0 == self.get_operative_path_len_constraint(prefix) {
+            return false;
+        }
+        // should path settings be used more generally than time of interest? Not doing that at
+        // present because policy and name constraints are more variable than use of current time
+        // as time of interest
+        if !(compare_names(
+            cert.decoded().tbs_certificate().issuer(),
+            issuer.decoded().tbs_certificate().subject(),
+        ) && self.check_names_in_partial_path(prefix)
+            && self.check_validity_in_partial_path(prefix, cps))
+        {
+            return false;
+        }
+        pe.verify_signature_message(
+            pe,
+            &defer_cert.tbs_field,
+            cert.decoded().signature(),
+            cert.decoded().tbs_certificate().signature(),
+            issuer.as_ref().tbs_certificate().subject_public_key_info(),
+        )
+        .is_ok()
+            && !self.pub_key_in_path(cert, prefix)
+    }
+}
+
+/// Adds `path` to the paths `additions` holds for `key`, unless it is already there, keeping the
+/// order paths were added in.
+fn add_partial_path(
+    additions: &mut BTreeMap<String, Vec<Vec<usize>>>,
+    key: String,
+    path: Vec<usize>,
+) {
+    let paths = additions.entry(key).or_default();
+    if !paths.contains(&path) {
+        paths.push(path);
     }
 }
 

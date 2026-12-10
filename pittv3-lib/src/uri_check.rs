@@ -945,11 +945,17 @@ mod check_impl {
         let mut cpr = CertificationPathResults::new();
         let processed =
             process_ocsp_response(pe, cps, &mut cpr, &body, issuer.decoded(), 0, uri, target);
-        let status = match processed.is_ok() {
-            true => UriStatus::CorrectData,
-            false => UriStatus::IncorrectData,
+        // certval reports a response that verified and says the certificate is revoked as an
+        // error, which is how a revocation reaches path validation. For this check it is a correct
+        // answer: the responder works, and the certificate is what is wrong.
+        let (status, detail) = match processed {
+            Ok(()) => (UriStatus::CorrectData, None),
+            Err(Error::PathValidation(PathValidationStatus::CertificateRevoked)) => (
+                UriStatus::CorrectData,
+                Some("the responder reports the certificate revoked".to_string()),
+            ),
+            Err(e) => (UriStatus::IncorrectData, Some(format!("{e:?}"))),
         };
-        let detail = processed.err().map(|e| format!("{e:?}"));
         row(uri, UriExtension::Ocsp, status, timing_ms, detail)
     }
 
@@ -1228,5 +1234,117 @@ mod remote_impl {
             },
         )
         .await
+    }
+}
+
+#[cfg(all(test, feature = "revocation", feature = "rsa"))]
+mod tests {
+    //! The OCSP row of the check, against a response captured from ocsp.disa.mil on 2026-12-09
+    //! for a DoD device certificate revoked on 2026-06-26. The response also answers for two other
+    //! certificates, both good, so the row depends on the entry for this one.
+
+    use super::*;
+    use certval::{CertificationPathSettings, PkiEnvironment, TimeOfInterest};
+
+    const DIR: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../certval/tests/examples/ocsp_revoked"
+    );
+    /// 2026-12-10T00:00:00Z: after the response was produced, before its nextUpdate (2026-12-16).
+    const TIME_OF_INTEREST: u64 = 1_796_860_800;
+
+    fn read(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{DIR}/{name}")).unwrap()
+    }
+
+    /// Answers every OCSP request with `response` and every retrieval with nothing, so the rows
+    /// other than the OCSP one report the repository unreachable and fetch nothing.
+    struct CannedOcsp {
+        response: Vec<u8>,
+    }
+
+    impl UriFetcher for CannedOcsp {
+        async fn get(&self, _uri: &str, _limits: FetchLimits) -> FetchOutcome {
+            FetchOutcome {
+                ok: false,
+                body: vec![],
+                elapsed_ms: 0,
+            }
+        }
+
+        async fn post_ocsp(
+            &self,
+            _uri: &str,
+            _request: &[u8],
+            _limits: FetchLimits,
+        ) -> FetchOutcome {
+            FetchOutcome {
+                ok: true,
+                body: self.response.clone(),
+                elapsed_ms: 0,
+            }
+        }
+    }
+
+    /// The OCSP row of a check of the revoked device certificate, its issuer supplied, with
+    /// `response` as the responder's answer.
+    fn ocsp_row(response: Vec<u8>) -> UriCheckResult {
+        let mut pe = PkiEnvironment::new();
+        pe.populate_5280_pki_environment();
+        let mut cps = CertificationPathSettings::new();
+        cps.set_time_of_interest(TimeOfInterest::from_unix_secs(TIME_OF_INTEREST).unwrap());
+        let target = read("revoked-device.der");
+        let issuer = read("DOD_DERILITY_CA-5.der");
+        let report = tokio_test::block_on(check_uris_in_cert(
+            &pe,
+            &cps,
+            &CannedOcsp { response },
+            &target,
+            Some(&issuer),
+            UriCheckOptions {
+                auto_discover: false,
+                is_trust_anchor: false,
+                blocklist: &[],
+            },
+        ));
+        report
+            .results
+            .into_iter()
+            .find(|r| r.extension == UriExtension::Ocsp)
+            .expect("the device certificate names an OCSP responder")
+    }
+
+    /// A responder that answers "revoked" is working: the row is correct data, and its detail says
+    /// what the answer was.
+    #[test]
+    fn a_revoked_answer_is_correct_data() {
+        let row = ocsp_row(read("revoked-device-ocsp-response.der"));
+        assert_eq!(UriStatus::CorrectData, row.status, "{row:?}");
+        assert!(
+            row.detail.as_deref().is_some_and(|d| d.contains("revoked")),
+            "{row:?}"
+        );
+    }
+
+    /// The same response with one byte of its signature changed does not verify, so the row is
+    /// incorrect data. Shows that the row above reflects a response certval accepted, not any bytes
+    /// at all.
+    #[test]
+    fn a_response_whose_signature_does_not_verify_is_incorrect_data() {
+        use certval::ocsp::{BasicOcspResponse, OcspResponse};
+        use der::asn1::{BitString, OctetString};
+        use der::Decode;
+
+        let mut response =
+            OcspResponse::from_der(&read("revoked-device-ocsp-response.der")).unwrap();
+        let bytes = response.response_bytes.as_mut().unwrap();
+        let mut basic = BasicOcspResponse::from_der(bytes.response.as_bytes()).unwrap();
+        let mut signature = basic.signature.raw_bytes().to_vec();
+        signature[0] ^= 0x01;
+        basic.signature = BitString::from_bytes(&signature).unwrap();
+        bytes.response = OctetString::new(basic.to_der().unwrap()).unwrap();
+
+        let row = ocsp_row(response.to_der().unwrap());
+        assert_eq!(UriStatus::IncorrectData, row.status, "{row:?}");
     }
 }

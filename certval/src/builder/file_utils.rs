@@ -387,6 +387,21 @@ pub(crate) fn now_unix_secs() -> u64 {
         .unwrap_or_default()
 }
 
+/// How long a URI blocklist entry expiring at `expires_at` has left and where it is kept, for the
+/// messages that report an entry being added or honoured, so a blocklisted URI is never skipped
+/// without saying for how long and how to clear it. `file` is `None` for a blocklist kept in memory
+/// for the run.
+#[cfg(feature = "remote")]
+pub(crate) fn blocklist_entry_note(expires_at: u64, file: Option<&str>) -> String {
+    let minutes = expires_at.saturating_sub(now_unix_secs()).div_ceil(60);
+    match file {
+        Some(file) => format!(
+            "for another {minutes} min, in {file} (remove the entry or the file to retry sooner)"
+        ),
+        None => format!("for another {minutes} min, in memory for this run"),
+    }
+}
+
 /// `read_blocklist` accepts a string containing the name of a file that notionally contains JSON
 /// data that represents a blocklist and returns the URIs on it that are still blocked, each with
 /// the time it stops being blocked.
@@ -622,4 +637,24 @@ fn loads_all_certs_from_pem_bundle() {
         filename: String::new(),
         bytes: der2,
     }));
+}
+
+// A blocklist entry is reported with the minutes it has left, rounded up so a live entry never
+// reads as zero, and where it is kept, with how to clear it when that is a file.
+#[cfg(feature = "remote")]
+#[test]
+fn blocklist_entry_note_says_how_long_and_where() {
+    let in_an_hour = now_unix_secs() + 3600;
+    assert_eq!(
+        "for another 60 min, in /dl/blocklist.json (remove the entry or the file to retry sooner)",
+        blocklist_entry_note(in_an_hour, Some("/dl/blocklist.json"))
+    );
+    assert_eq!(
+        "for another 1 min, in memory for this run",
+        blocklist_entry_note(now_unix_secs() + 1, None)
+    );
+    assert_eq!(
+        "for another 0 min, in memory for this run",
+        blocklist_entry_note(0, None)
+    );
 }

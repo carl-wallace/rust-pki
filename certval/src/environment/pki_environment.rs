@@ -653,7 +653,9 @@ impl PkiEnvironment {
     /// and each builds paths among its own certificates only: partial paths are found within a
     /// source, so certificates that should be considered together belong in one. Combine stores and
     /// folders of intermediates with [`CertSource::merge`] or [`CertSource::merge_cbor`], then run
-    /// [`CertSource::initialize`] and [`CertSource::find_all_partial_paths`] over the result.
+    /// [`CertSource::initialize`] and [`CertSource::find_all_partial_paths`] over the result, or
+    /// [`CertSource::expand_partial_paths`] when merging into a source whose partial paths were
+    /// already found against the same trust anchors.
     ///
     /// Dynamic building (`BuildAndValidate::run` with a fetcher that fetches, which needs `std`) adds
     /// what it fetches to this source, so it needs this source set and no other: with sources also
@@ -830,8 +832,13 @@ impl PkiEnvironment {
         }
     }
 
-    /// Adds a CRL to the store
+    /// Offers a CRL to each registered [`CrlSource`]. Succeeds when at least one keeps it, or when
+    /// none is registered (there is nowhere to save, so nothing failed); `Err(NotFound)` means every
+    /// registered source refused it.
     pub fn add_crl(&self, crl_buf: &[u8], crl: &CertificateList<Raw>, uri: &str) -> Result<()> {
+        if self.crl_sources.is_empty() {
+            return Ok(());
+        }
         let mut at_least_one_success = false;
         for f in &self.crl_sources {
             if f.add_crl(crl_buf, crl, uri).is_ok() {
@@ -1466,5 +1473,21 @@ mod crl_candidate_tests {
         let toi = TimeOfInterest::from_unix_secs(500).unwrap();
         assert_eq!(vec![(0, 3), (0, 2)], order(&pe, toi));
         assert_eq!(4, order(&pe, TimeOfInterest::disabled()).len());
+    }
+
+    // With no CRL source registered there is nowhere to save, so offering a CRL succeeds; with
+    // sources registered and every one refusing, it is NotFound.
+    #[test]
+    fn add_crl_succeeds_with_no_source_and_fails_when_every_source_refuses() {
+        use der::Decode;
+        const CRL: &[u8] = include_bytes!("../../tests/examples/pem_crl/AmazonRootCA1.der.crl");
+        let crl = CertificateList::<Raw>::from_der(CRL).unwrap();
+        let uri = "http://crl.example/amazon.crl";
+
+        let mut pe = PkiEnvironment::new();
+        assert_eq!(Ok(()), pe.add_crl(CRL, &crl, uri));
+
+        pe.add_crl_source(Box::new(Candidates(vec![])));
+        assert_eq!(Err(Error::NotFound), pe.add_crl(CRL, &crl, uri));
     }
 }

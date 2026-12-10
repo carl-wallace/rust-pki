@@ -70,7 +70,8 @@ installed and what transits the network:
 - DoD **InstallRoot** streams are accepted as trust anchor or CA inputs.
 - **CBOR stores** are both an input and an output: `--cbor` for CA certificates and partial paths,
   `--ta-cbor` for trust anchors, and `--generate --cbor-ta-store` to write one. A store built once
-  is reused, so paths already calculated are not recalculated.
+  is reused, so paths already calculated are not recalculated, and CA certificates added to it
+  extend its partial paths rather than recomputing them.
 - Trust anchors may come from the **webpki-roots** crate (`--webpki-tas`), and the GUIs offer
   built-in stores — U.S. DoD NIPR production, operational test (JITC), and production with the
   Interoperability and CCEB Interoperability roots, DoD ECA, DoD WCF, the Purebred development
@@ -107,7 +108,9 @@ installed and what transits the network:
 
 - `--check-uris` reports per-URI reachability and correctness for the AIA, SIA, CRL DP and
   freshest-CRL extensions of one certificate, independently of path processing and with no store
-  required; the issuer is discovered from AIA caIssuers or supplied with `--issuer`.
+  required; the issuer is discovered from AIA caIssuers or supplied with `--issuer`. An OCSP
+  responder that answers "revoked" is reported as correct data, with the answer in the detail, and
+  each URI checked during validation is logged with its result.
 - The store can be interrogated: partial paths overall, for a target, or for a leaf CA; the
   certificates it holds; the name constraints in force; the trust anchors loaded; and the AIA and
   SIA URIs present, optionally downloading what they name.

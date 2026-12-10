@@ -10,8 +10,8 @@
 //! nothing, validate the same path twice, or stop before the path it needed was reachable, and
 //! nothing would say so.
 //!
-//! The steps are synchronous helpers, so the asynchronous run and the one that builds without `std`
-//! share them.
+//! The steps are synchronous helpers, so the asynchronous run and the synchronous one
+//! ([`run_local`](crate::BuildAndValidate::run_local)) share them.
 
 use alloc::{collections::BTreeSet, vec::Vec};
 

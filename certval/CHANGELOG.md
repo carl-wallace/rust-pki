@@ -6,6 +6,49 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 and are retained as history. None was published to crates.io. For what the crate does now,
 see the most recent entry.*
 
+## [0.2.0-rc.6] - 2026-12-10
+
+### Removed
+- `PR_BLOCKLIST_USAGE` and `PR_ALLOWLIST_USAGE`, with their `CertificationPathResults` accessors
+  (`get_`/`set_blocklist_usage`, `get_`/`set_allowlist_usage`, `set_blocklist_usage_for_item`,
+  `set_allowlist_usage_for_item`), and `PathValidationStatus::CertificateBlocklisted`: parts of a
+  certificate blocklist and allowlist that was never implemented, so nothing set or returned them.
+  A caller can block or allow certificates with a `RevocationStatusCache` registered ahead of any
+  other, answering `CertificateRevoked` or `Valid` from `get_status`; the outcome is reported as
+  revoked, or valid, from the cache.
+
+### Added
+- `CertSource` tracks through what index its partial paths are complete, and
+  `expand_partial_paths` finds only the paths that certificates appended since then make possible,
+  checking signatures on the new links alone. `find_all_partial_paths` is refactored onto the same
+  helpers and its output is unchanged.
+- `build_and_validate_local`, the synchronous counterpart of `build_and_validate`: one
+  `run_local` pass over a shared `PkiEnvironment`, fetching nothing.
+- `BuildOutcome::no_paths`: why the builder found no path for the target, when it gave a reason
+  (for instance, no certificate source registered).
+
+### Changed
+- `BuildOutcome::summary` is an `Option`, `None` from `build_and_validate_local`.
+- `build_and_validate` takes a `Stapler`, as `BuildAndValidate::run` does; pass `NoStapler` for the
+  previous behavior.
+- `BuildAndValidate::run` expands partial paths after each pass's fetches.
+- "Not usable" is logged only for an OCSP response that leaves the status undetermined, not for a
+  verified "revoked" response.
+- A stapled CRL is tried when the stapled OCSP response for the same certificate leaves its status
+  undetermined, in `check_revocation` and `check_revocation_local`; it was tried only when no
+  response was stapled.
+- An OCSP response whose signature does not verify is reported as
+  `PathValidation(SignatureVerificationFailure)` rather than `Unrecognized`.
+- Revocation checking logs each certificate whose status it could not determine, so a certificate
+  with no revocation data to try is named in the log as well as one whose data was refused.
+- The URI blocklist is logged where it will be seen: a URI added to it, and a fetch skipped because
+  of it, are each logged at `warn` (an addition from a failed certificate fetch, at `error` with the
+  failure) with how long the entry has left and where it is kept, and a download folder's blocklist
+  is counted when the fetcher reads it. A failed CRL fetch that adds its URI was logged only at
+  `debug`.
+- `HttpCertificateFetcher` honors a URI blocklist entry's expiry when skipping a fetch: an expired
+  entry is dropped and the URI tried again.
+
 ## [0.2.0-rc.5]
 
 ### Added

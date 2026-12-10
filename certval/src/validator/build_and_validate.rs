@@ -188,8 +188,11 @@ impl BuildAndValidate {
     /// Set the source first, with every intermediate the targets may need merged into it (see
     /// [`CertSource::merge`] and [`CertSource::merge_cbor`]), prepared with
     /// [`CertSource::initialize`] and, unless its partial paths came with it,
-    /// [`CertSource::find_all_partial_paths`]. It stays registered afterwards, holding everything
-    /// fetched, parsed and with its partial paths current, so it can be taken off with
+    /// [`CertSource::find_all_partial_paths`] ([`CertSource::expand_partial_paths`] after merging
+    /// into a store that came with its paths). After each fetch the loop extends the partial paths
+    /// with those through what was added, rather than finding them all again. The source stays
+    /// registered afterwards, holding everything fetched, parsed and with its partial paths
+    /// current, so it can be taken off with
     /// [`PkiEnvironment::take_certificate_source`] and serialized as a store, whichever way the run
     /// stopped except [`DynamicBuildStop::PoolInvalid`].
     pub async fn run(
@@ -279,8 +282,10 @@ impl BuildAndValidate {
                         summary.stop = DynamicBuildStop::PoolInvalid(e);
                         break;
                     }
-                    // The search reads the source it is given, not the environment's.
-                    pool.find_all_partial_paths(pe, cps);
+                    // Only the paths through what was appended are searched for; the source's
+                    // existing paths stay as they are. The search reads the source it is given,
+                    // not the environment's.
+                    pool.expand_partial_paths(pe, cps);
                     collect_uris_from_aia_and_sia_for_graph_build(
                         pool.certs(),
                         &mut uris,
