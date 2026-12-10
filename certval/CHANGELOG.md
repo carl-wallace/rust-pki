@@ -6,7 +6,7 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 and are retained as history. None was published to crates.io. For what the crate does now,
 see the most recent entry.*
 
-## [0.2.0-rc.6] - 2026-12-10
+## [0.2.0-rc.6] - 2026-12-11
 
 ### Removed
 - `PR_BLOCKLIST_USAGE` and `PR_ALLOWLIST_USAGE`, with their `CertificationPathResults` accessors
