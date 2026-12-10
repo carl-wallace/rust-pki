@@ -1333,8 +1333,9 @@ pub(crate) fn process_crl(
     }
 
     if let Some(uri) = uri {
-        // Debug rather than error: an environment with no CRL source registered keeps nothing, which
-        // is a configuration rather than a failure, and the CRL is used for this check either way.
+        // An environment with no CRL source registered succeeds here without saving. A failure means
+        // every registered source refused the CRL; debug rather than error because the CRL is used
+        // for this check either way.
         if let Err(e) = pe.add_crl(crl_buf, &crl, uri) {
             debug!("Failed to save CRL with: {e}");
         }
