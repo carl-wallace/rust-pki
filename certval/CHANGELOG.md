@@ -39,6 +39,8 @@ see the most recent entry.*
   failure) with how long the entry has left and where it is kept, and a download folder's blocklist
   is counted when the fetcher reads it. A failed CRL fetch that adds its URI was logged only at
   `debug`.
+- `HttpCertificateFetcher` honors a URI blocklist entry's expiry when skipping a fetch: an expired
+  entry is dropped and the URI tried again.
 
 ## [0.2.0-rc.5]
 

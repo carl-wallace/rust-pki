@@ -486,13 +486,20 @@ pub async fn fetch_to_buffer(
     // URIs may be piled up by the caller with the start_index used to ignore URIs that were
     // already processed.
     for target in uris.iter().skip(start_index) {
-        // skip targets that have been placed on the blocklist (like URIs from an intranet)
-        if let Some(expires_at) = blocklist.get(target) {
-            warn!(
-                "Skipping {target}: on the URI blocklist {}",
-                blocklist_entry_note(*expires_at, blocklist_file.as_deref())
-            );
-            continue;
+        // Skip targets on the blocklist (like URIs from an intranet) until their entries expire.
+        match blocklist.get(target) {
+            Some(expires_at) if *expires_at > now_unix_secs() => {
+                warn!(
+                    "Skipping {target}: on the URI blocklist {}",
+                    blocklist_entry_note(*expires_at, blocklist_file.as_deref())
+                );
+                continue;
+            }
+            Some(_) => {
+                blocklist.remove(target);
+                info!("The URI blocklist entry for {target} has expired; fetching it again");
+            }
+            None => {}
         }
 
         // The files this URI produced last time, if they are all still there. A 304 is only worth
@@ -791,5 +798,70 @@ mod tests {
     fn a_drive_prefixed_segment_is_set_aside() {
         let name = artifact_name("C:foo", "http://example.test/C:foo");
         assert!(name.starts_with("tmp-") && name.ends_with(".bin"), "{name}");
+    }
+
+    /// A live blocklist entry skips the URI and is left as it was; an expired one lets it be tried
+    /// again. The URI here cannot answer, so trying it again records it afresh with a new expiry.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn an_expired_blocklist_entry_is_tried_again() {
+        use crate::builder::file_utils::now_unix_secs;
+        use crate::*;
+        use alloc::collections::BTreeMap;
+        use core::time::Duration;
+
+        // Port 9 (discard) on the loopback address: refused at once, or failing within the timeout.
+        let uri = "http://127.0.0.1:9/ca.p7c".to_string();
+        let mut pe = PkiEnvironment::new();
+        pe.populate_5280_pki_environment();
+        let toi = TimeOfInterest::from_unix_secs(now_unix_secs()).unwrap();
+
+        let live = now_unix_secs() + 3600;
+        let mut blocklist = BTreeMap::from([(uri.clone(), live)]);
+        let mut source = CertSource::new();
+        fetch_to_buffer(
+            &pe,
+            core::slice::from_ref(&uri),
+            "",
+            &mut source,
+            0,
+            &mut BTreeMap::new(),
+            &mut blocklist,
+            toi,
+            Duration::from_secs(2),
+            1 << 20,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            Some(&live),
+            blocklist.get(&uri),
+            "a live entry is left alone"
+        );
+
+        let mut blocklist = BTreeMap::from([(uri.clone(), 1)]);
+        fetch_to_buffer(
+            &pe,
+            core::slice::from_ref(&uri),
+            "",
+            &mut source,
+            0,
+            &mut BTreeMap::new(),
+            &mut blocklist,
+            toi,
+            Duration::from_secs(2),
+            1 << 20,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+        let renewed = *blocklist
+            .get(&uri)
+            .expect("the failed retry is recorded again");
+        assert!(
+            renewed > now_unix_secs(),
+            "recorded afresh, not left expired: {renewed}"
+        );
     }
 }
