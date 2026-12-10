@@ -13,8 +13,13 @@ see the most recent entry.*
   `expand_partial_paths` finds only the paths that certificates appended since then make possible,
   checking signatures on the new links alone. `find_all_partial_paths` is refactored onto the same
   helpers and its output is unchanged.
+- `build_and_validate_local`, the synchronous counterpart of `build_and_validate`: one
+  `run_local` pass over a shared `PkiEnvironment`, fetching nothing.
+- `BuildOutcome::no_paths`: why the builder found no path for the target, when it gave a reason
+  (for instance, no certificate source registered).
 
 ### Changed
+- `BuildOutcome::summary` is an `Option`, `None` from `build_and_validate_local`.
 - `build_and_validate` takes a `Stapler`, as `BuildAndValidate::run` does; pass `NoStapler` for the
   previous behavior.
 - `BuildAndValidate::run` expands partial paths after each pass's fetches.

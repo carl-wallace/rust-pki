@@ -7,7 +7,8 @@
 //! stopped.
 //!
 //! [`build_and_validate()`] is a run for one target with the observer already supplied, for callers
-//! that want the outcome for one certificate and nothing else.
+//! that want the outcome for one certificate and nothing else; [`build_and_validate_local()`] is the
+//! same over [`run_local`](BuildAndValidate::run_local), synchronous and fetching nothing.
 
 use alloc::{string::String, vec::Vec};
 
@@ -111,7 +112,7 @@ pub struct TriedPath {
     pub outcome: Result<()>,
 }
 
-/// What [`build_and_validate()`] found for its target.
+/// What [`build_and_validate()`] or [`build_and_validate_local()`] found for its target.
 #[derive(Clone)]
 pub struct BuildOutcome {
     /// Every path tried, in the order tried, each once however many passes found it. Under
@@ -121,8 +122,13 @@ pub struct BuildOutcome {
     /// Set when building rejected the target itself, for instance because it is not valid at the
     /// time of interest. No path is tried in that case.
     pub target_rejected: Option<Error>,
-    /// What the building loop did.
-    pub summary: DynamicBuildSummary,
+    /// Why the builder found no path for the target, when it gave a reason rather than an empty
+    /// list: for instance, no certificate source registered. Taken from the last pass that found
+    /// none, so with `tried` empty and this `None`, the builder simply found no path.
+    pub no_paths: Option<Error>,
+    /// What the building loop did: `None` from [`build_and_validate_local()`], which makes one
+    /// pass and fetches nothing.
+    pub summary: Option<DynamicBuildSummary>,
 }
 
 impl BuildOutcome {
@@ -156,42 +162,97 @@ pub async fn build_and_validate<S: Stapler, F: CertificateFetcher>(
     stapler: &mut S,
     fetcher: &mut F,
 ) -> BuildOutcome {
-    /// Keeps every path tried, and why building rejected the target if it did.
-    #[derive(Default)]
-    struct Keep {
-        tried: Vec<TriedPath>,
-        target_rejected: Option<Error>,
-    }
-
-    impl BuildObserver for Keep {
-        async fn path(&mut self, _pe: &PkiEnvironment, record: &PathRecord<'_>) {
-            self.tried.push(TriedPath {
-                path: record.path.clone(),
-                results: record.results.clone(),
-                outcome: *record.outcome,
-            });
-        }
-
-        fn rejected(&mut self, _target: usize, error: &Error) {
-            self.target_rejected = Some(*error);
-        }
-    }
-
-    let mut keep = Keep::default();
+    let mut observer = BuildAndValidateObserver::default();
     let summary = BuildAndValidate::new(cps.clone(), stop)
         .run(
             pe,
             core::slice::from_ref(target),
             stapler,
-            &mut keep,
+            &mut observer,
             fetcher,
         )
         .await;
 
-    BuildOutcome {
-        tried: keep.tried,
-        target_rejected: keep.target_rejected,
-        summary,
+    observer.into_outcome(Some(summary))
+}
+
+/// Builds and validates paths for `target` as [`build_and_validate()`] does, in one pass over the
+/// certificate sources registered on `pe`, fetching nothing and checking revocation with
+/// `check_revocation_local`: what is stapled, cached or held by a registered CRL source.
+///
+/// A [`BuildAndValidate::run_local`] over the one target that keeps every path. Synchronous, takes
+/// the environment shared, and is available in every build, including one without `std`. The
+/// outcome's `summary` is `None`.
+pub fn build_and_validate_local<S: Stapler>(
+    pe: &PkiEnvironment,
+    cps: &CertificationPathSettings,
+    target: &PDVCertificate,
+    stop: StopAt,
+    stapler: &mut S,
+) -> BuildOutcome {
+    let mut observer = BuildAndValidateObserver::default();
+    BuildAndValidate::new(cps.clone(), stop).run_local(
+        pe,
+        core::slice::from_ref(target),
+        stapler,
+        &mut observer,
+    );
+    observer.into_outcome(None)
+}
+
+/// The observer behind [`build_and_validate()`] and [`build_and_validate_local()`]: keeps every path
+/// tried, why building rejected the target if it did, and why it found no path if it said.
+#[derive(Default)]
+struct BuildAndValidateObserver {
+    tried: Vec<TriedPath>,
+    target_rejected: Option<Error>,
+    no_paths: Option<Error>,
+}
+
+impl BuildAndValidateObserver {
+    fn record_path(&mut self, record: &PathRecord<'_>) {
+        self.tried.push(TriedPath {
+            path: record.path.clone(),
+            results: record.results.clone(),
+            outcome: *record.outcome,
+        });
+    }
+
+    fn into_outcome(self, summary: Option<DynamicBuildSummary>) -> BuildOutcome {
+        BuildOutcome {
+            tried: self.tried,
+            target_rejected: self.target_rejected,
+            no_paths: self.no_paths,
+            summary,
+        }
+    }
+}
+
+impl BuildObserver for BuildAndValidateObserver {
+    async fn path(&mut self, _pe: &PkiEnvironment, record: &PathRecord<'_>) {
+        self.record_path(record);
+    }
+
+    fn no_paths(&mut self, _pe: &PkiEnvironment, _target: usize, error: Option<&Error>) {
+        self.no_paths = error.copied();
+    }
+
+    fn rejected(&mut self, _target: usize, error: &Error) {
+        self.target_rejected = Some(*error);
+    }
+}
+
+impl LocalBuildObserver for BuildAndValidateObserver {
+    fn path(&mut self, _pe: &PkiEnvironment, record: &PathRecord<'_>) {
+        self.record_path(record);
+    }
+
+    fn no_paths(&mut self, _pe: &PkiEnvironment, _target: usize, error: Option<&Error>) {
+        self.no_paths = error.copied();
+    }
+
+    fn rejected(&mut self, _target: usize, error: &Error) {
+        self.target_rejected = Some(*error);
     }
 }
 
