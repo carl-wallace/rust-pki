@@ -114,8 +114,15 @@ async fn fetches_the_missing_intermediate_and_validates() {
     let mut pe = environment_with(CertSource::new());
     let mut fetcher = serving_the_intermediate();
 
-    let found =
-        build_and_validate(&mut pe, &cps, &target(), StopAt::FirstValid, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert!(
         found.is_valid(),
@@ -151,7 +158,15 @@ async fn exhausted_keeps_fetching_after_a_valid_path() {
     let mut pe = environment_with(pool_of(&environment(), &cps, CA));
     let mut fetcher = serving_the_intermediate();
 
-    let found = build_and_validate(&mut pe, &cps, &target(), StopAt::Exhausted, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::Exhausted,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert!(found.is_valid());
     assert_eq!(found.tried.len(), 1);
@@ -166,8 +181,15 @@ async fn stops_when_a_fetch_adds_nothing() {
     let mut pe = environment_with(CertSource::new());
     let mut fetcher = StubFetcher::default();
 
-    let found =
-        build_and_validate(&mut pe, &cps, &target(), StopAt::FirstValid, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert!(!found.is_valid());
     assert!(found.tried.is_empty());
@@ -185,8 +207,15 @@ async fn stops_on_a_failed_fetch() {
         ..serving_the_intermediate()
     };
 
-    let found =
-        build_and_validate(&mut pe, &cps, &target(), StopAt::FirstValid, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert!(!found.is_valid());
     assert_eq!(
@@ -208,8 +237,15 @@ async fn a_fetch_that_fails_after_adding_leaves_the_pool_parsed_and_searched() {
         ..serving_the_intermediate()
     };
 
-    let found =
-        build_and_validate(&mut pe, &cps, &target(), StopAt::FirstValid, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert_eq!(
         found.summary.stop,
@@ -231,8 +267,15 @@ async fn settles_without_fetching_when_the_pool_already_has_the_path() {
     let mut pe = environment_with(pool_of(&environment(), &cps, CA));
     let mut fetcher = serving_the_intermediate();
 
-    let found =
-        build_and_validate(&mut pe, &cps, &target(), StopAt::FirstValid, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert!(found.is_valid());
     assert!(fetcher.requested.is_empty());
@@ -249,8 +292,15 @@ async fn a_target_rejected_while_building_is_settled() {
     let mut pe = environment_with(CertSource::new());
     let mut fetcher = serving_the_intermediate();
 
-    let found =
-        build_and_validate(&mut pe, &cps, &target(), StopAt::FirstValid, &mut fetcher).await;
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
 
     assert!(matches!(
         found.target_rejected,
@@ -620,4 +670,31 @@ fn stapled_revocation_data_ignores_what_it_cannot_read() {
         TimeOfInterest::default(),
     );
     assert!(stapled.is_empty());
+}
+
+// `build_and_validate` hands every path to the caller's stapler before validating it, as
+// `the_stapler_is_applied_before_validation` shows for `run_local`. Revocation checking is off in
+// these settings, so the marker is carried, not read.
+#[tokio::test]
+async fn build_and_validate_staples_each_path_it_validates() {
+    let cps = settings();
+    let mut pe = environment_with(CertSource::new());
+    let mut fetcher = serving_the_intermediate();
+    let mut stapler = MarkingStapler::default();
+
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &target(),
+        StopAt::FirstValid,
+        &mut stapler,
+        &mut fetcher,
+    )
+    .await;
+
+    assert!(found.is_valid());
+    assert_eq!(found.tried.len(), stapler.calls);
+    for tried in &found.tried {
+        assert_eq!(tried.path.crls.last().unwrap().as_deref(), Some(MARKER));
+    }
 }

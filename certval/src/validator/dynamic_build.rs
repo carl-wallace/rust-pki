@@ -144,11 +144,16 @@ impl BuildOutcome {
 /// certificate source on `pe` first, as [`BuildAndValidate`]'s `run` describes; an empty
 /// [`CertSource::new`] is fine when every intermediate is to be fetched. It stays set afterwards,
 /// holding everything fetched.
-pub async fn build_and_validate<F: CertificateFetcher>(
+///
+/// `stapler` puts revocation data the caller holds into each path before it is validated, for
+/// instance the CRLs and OCSP responses that arrived with a signed message
+/// ([`StapledRevocationData`]); pass [`NoStapler`] when there is none.
+pub async fn build_and_validate<S: Stapler, F: CertificateFetcher>(
     pe: &mut PkiEnvironment,
     cps: &CertificationPathSettings,
     target: &PDVCertificate,
     stop: StopAt,
+    stapler: &mut S,
     fetcher: &mut F,
 ) -> BuildOutcome {
     /// Keeps every path tried, and why building rejected the target if it did.
@@ -177,7 +182,7 @@ pub async fn build_and_validate<F: CertificateFetcher>(
         .run(
             pe,
             core::slice::from_ref(target),
-            &mut NoStapler,
+            stapler,
             &mut keep,
             fetcher,
         )

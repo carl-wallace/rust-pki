@@ -15,6 +15,8 @@ see the most recent entry.*
   helpers and its output is unchanged.
 
 ### Changed
+- `build_and_validate` takes a `Stapler`, as `BuildAndValidate::run` does; pass `NoStapler` for the
+  previous behavior.
 - `BuildAndValidate::run` expands partial paths after each pass's fetches.
 - "Not usable" is logged only for an OCSP response that leaves the status undetermined, not for a
   verified "revoked" response.
