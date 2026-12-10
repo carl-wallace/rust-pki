@@ -4,8 +4,6 @@
 //! in support of determining the revocation status of a certificates in a certification path. It
 //! relies on several types of capabilities:
 //! - Presence of OcspNoCheck extension
-//! - Allowlist (i.e., certificates that have been declared "not revoked" by configuration)
-//! - Blocklist (i.e., certificates that have been declared "revoked" by configuration)
 //! - Cached revocation status (i.e., certificates whose "revoked" or "not revoked" status has been
 //!   previously determined and saved in a cache that implements the [`RevocationStatusCache`](crate::RevocationStatusCache) trait.
 //! - Locally available CRLs (i.e., from file system or provided by application)

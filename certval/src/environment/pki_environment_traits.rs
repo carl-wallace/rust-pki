@@ -626,7 +626,6 @@ pub trait RevocationStatusCache {
         status: PathValidationStatus,
     );
 }
-// TODO add allowlist and blocklist as RevocationStatusCache implementations
 
 /// The [`SignatureVerificationCache`] trait defines an interface for caching successful certificate
 /// signature verifications so a signature verified once (for example while building the partial-path

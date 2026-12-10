@@ -120,10 +120,6 @@ pub enum RevocationMethod {
     Crl,
     /// Status determined using an OCSP response, without a record of where the response came from
     Ocsp,
-    /// Status determined using a configured blocklist
-    Blocklist,
-    /// Status determined using a configured allowlist
-    Allowlist,
     /// Status determined from a previously cached determination rather than from revocation data
     /// examined on this run
     Cache,
@@ -726,8 +722,6 @@ pub fn revocation_outcomes_from_cpr(
     num_certs: usize,
 ) -> Vec<RevocationOutcome> {
     let nocheck = cpr.get_nocheck_usage();
-    let blocklist = cpr.get_blocklist_usage();
-    let allowlist = cpr.get_allowlist_usage();
     let ocsp_responses = cpr.get_ocsp_responses();
     #[cfg(feature = "revocation")]
     let crls = cpr.get_crl();
@@ -735,12 +729,7 @@ pub fn revocation_outcomes_from_cpr(
     let crls_none = crls.is_none();
     #[cfg(not(feature = "revocation"))]
     let crls_none = true;
-    if nocheck.is_none()
-        && blocklist.is_none()
-        && allowlist.is_none()
-        && ocsp_responses.is_none()
-        && crls_none
-    {
+    if nocheck.is_none() && ocsp_responses.is_none() && crls_none {
         return vec![];
     }
 
@@ -799,37 +788,28 @@ pub fn revocation_outcomes_from_cpr(
             }
         };
 
-        // Blocklist and allowlist are consulted before the source is read: they are not rungs of the
-        // checker's ladder but decisions about whether a URI may be fetched at all, so nothing
-        // records them as a source.
-        let (method, determined_status) = if flag_at(&blocklist, pos) {
-            (RevocationMethod::Blocklist, RevocationStatus::Revoked)
-        } else if flag_at(&allowlist, pos) {
-            (RevocationMethod::Allowlist, RevocationStatus::NotRevoked)
-        } else {
-            match source_at(pos) {
-                Some(RevocationSource::NoCheckExtension) => {
+        let (method, determined_status) = match source_at(pos) {
+            Some(RevocationSource::NoCheckExtension) => {
+                (RevocationMethod::OcspNoCheck, RevocationStatus::NotChecked)
+            }
+            Some(RevocationSource::Cache) => settled(RevocationMethod::Cache),
+            Some(RevocationSource::StapledOcsp) => settled(RevocationMethod::StapledOcsp),
+            Some(RevocationSource::StapledCrl) => settled(RevocationMethod::StapledCrl),
+            Some(RevocationSource::LocalCrl) => settled(RevocationMethod::LocalCrl),
+            Some(RevocationSource::OcspFromAia) => settled(RevocationMethod::OcspFromAia),
+            Some(RevocationSource::RemoteCrlDp) => settled(RevocationMethod::RemoteCrlDp),
+            // Nothing settled this position, the results predate the checker recording
+            // sources, or the source is one this build does not name. Fall back to what the
+            // artifacts show, which distinguishes CRL from OCSP but not where either came from.
+            _ => {
+                if flag_at(&nocheck, pos) {
                     (RevocationMethod::OcspNoCheck, RevocationStatus::NotChecked)
-                }
-                Some(RevocationSource::Cache) => settled(RevocationMethod::Cache),
-                Some(RevocationSource::StapledOcsp) => settled(RevocationMethod::StapledOcsp),
-                Some(RevocationSource::StapledCrl) => settled(RevocationMethod::StapledCrl),
-                Some(RevocationSource::LocalCrl) => settled(RevocationMethod::LocalCrl),
-                Some(RevocationSource::OcspFromAia) => settled(RevocationMethod::OcspFromAia),
-                Some(RevocationSource::RemoteCrlDp) => settled(RevocationMethod::RemoteCrlDp),
-                // Nothing settled this position, the results predate the checker recording
-                // sources, or the source is one this build does not name. Fall back to what the
-                // artifacts show, which distinguishes CRL from OCSP but not where either came from.
-                _ => {
-                    if flag_at(&nocheck, pos) {
-                        (RevocationMethod::OcspNoCheck, RevocationStatus::NotChecked)
-                    } else if artifacts_at(&ocsp_responses, pos) {
-                        settled(RevocationMethod::Ocsp)
-                    } else if crl_artifact_at(pos) {
-                        settled(RevocationMethod::Crl)
-                    } else {
-                        (RevocationMethod::None, RevocationStatus::Undetermined)
-                    }
+                } else if artifacts_at(&ocsp_responses, pos) {
+                    settled(RevocationMethod::Ocsp)
+                } else if crl_artifact_at(pos) {
+                    settled(RevocationMethod::Crl)
+                } else {
+                    (RevocationMethod::None, RevocationStatus::Undetermined)
                 }
             }
         };

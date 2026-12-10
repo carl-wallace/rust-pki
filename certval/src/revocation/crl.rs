@@ -387,8 +387,11 @@ async fn fetch_crl(
     }
 
     if let Some((blocklist_file, _)) = blocklist {
-        if crate::read_blocklist(blocklist_file).contains_key(uri) {
-            info!("{uri} is on the blocklist");
+        if let Some(expires_at) = crate::read_blocklist(blocklist_file).get(uri) {
+            log::warn!(
+                "Skipping CRL fetch from {uri}: on the URI blocklist {}",
+                crate::blocklist_entry_note(*expires_at, Some(blocklist_file))
+            );
             return Err(Error::UriOnBlocklist);
         }
     }
@@ -439,12 +442,19 @@ async fn fetch_crl(
             crate::builder::uri_utils::read_capped_body(response, max_bytes, uri).await
         }
         Err(e) => {
-            debug!(
-                "Failed to fetch CRL from {uri}: {}",
-                crate::builder::uri_utils::error_chain(&e)
-            );
-            if let Some((blocklist_file, ttl)) = blocklist {
-                crate::add_to_blocklist_file(blocklist_file, uri, ttl);
+            let cause = crate::builder::uri_utils::error_chain(&e);
+            match blocklist {
+                Some((blocklist_file, ttl)) => {
+                    crate::add_to_blocklist_file(blocklist_file, uri, ttl);
+                    log::warn!(
+                        "Failed to fetch CRL from {uri}: {cause}; added to the URI blocklist {}",
+                        crate::blocklist_entry_note(
+                            crate::now_unix_secs() + ttl.as_secs(),
+                            Some(blocklist_file)
+                        )
+                    );
+                }
+                None => debug!("Failed to fetch CRL from {uri}: {cause}"),
             }
             Err(Error::NetworkError)
         }

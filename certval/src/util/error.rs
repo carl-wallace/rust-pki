@@ -71,9 +71,6 @@ pub enum PathValidationStatus {
     RevocationStatusNotDetermined,
     /// CertificateOnHold relates to use of the on hold revocation status, which is seldom used.
     CertificateOnHold,
-    /// CertificateBlocklisted occurs when a certificate has essentially been manually revoked using a
-    /// blocklist in the configuration used during certification path processing.
-    CertificateBlocklisted,
     /// StatusCheckReliedOnStaleCrl occurs when revocation status was determined but required use of a
     /// stale CRL to do so.
     StatusCheckReliedOnStaleCrl,
@@ -207,7 +204,6 @@ impl fmt::Display for PathValidationStatus {
                 write!(f, "RevocationStatusNotDetermined")
             }
             PathValidationStatus::CertificateOnHold => write!(f, "CertificateOnHold"),
-            PathValidationStatus::CertificateBlocklisted => write!(f, "CertificateBlocklisted"),
             PathValidationStatus::StatusCheckReliedOnStaleCrl => {
                 write!(f, "StatusCheckReliedOnStaleCrl")
             }
@@ -284,7 +280,6 @@ fn error_test() {
     );
     let _s = format!("{}", PathValidationStatus::RevocationStatusNotDetermined);
     let _s = format!("{}", PathValidationStatus::CertificateOnHold);
-    let _s = format!("{}", PathValidationStatus::CertificateBlocklisted);
     let _s = format!("{}", PathValidationStatus::StatusCheckReliedOnStaleCrl);
     let _s = format!("{}", PathValidationStatus::Misconfiguration);
 

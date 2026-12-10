@@ -9,7 +9,7 @@ use std::fs;
 use std::time::Duration;
 
 #[cfg(feature = "remote")]
-use log::{debug, error};
+use log::{debug, error, info};
 
 use crate::*;
 
@@ -76,10 +76,18 @@ impl HttpCertificateFetcher {
         if download_folder.is_empty() {
             return Self::new(cps);
         }
+        let blocklist_file = uri_blocklist_file(download_folder);
+        let blocklist = read_blocklist(&blocklist_file);
+        if !blocklist.is_empty() {
+            info!(
+                "{} URI(s) on the URI blocklist in {blocklist_file} will be skipped until their entries expire",
+                blocklist.len()
+            );
+        }
         HttpCertificateFetcher {
             download_folder: Some(download_folder.to_string()),
             last_modified_map: read_last_modified_map(&last_modified_map_file(download_folder)),
-            blocklist: read_blocklist(&uri_blocklist_file(download_folder)),
+            blocklist,
             add_downloaded_certs,
             ..Self::new(cps)
         }

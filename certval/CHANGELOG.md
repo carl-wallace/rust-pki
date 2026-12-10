@@ -8,6 +8,15 @@ see the most recent entry.*
 
 ## [0.2.0-rc.6]
 
+### Removed
+- `PR_BLOCKLIST_USAGE` and `PR_ALLOWLIST_USAGE`, with their `CertificationPathResults` accessors
+  (`get_`/`set_blocklist_usage`, `get_`/`set_allowlist_usage`, `set_blocklist_usage_for_item`,
+  `set_allowlist_usage_for_item`), and `PathValidationStatus::CertificateBlocklisted`: parts of a
+  certificate blocklist and allowlist that was never implemented, so nothing set or returned them.
+  A caller can block or allow certificates with a `RevocationStatusCache` registered ahead of any
+  other, answering `CertificateRevoked` or `Valid` from `get_status`; the outcome is reported as
+  revoked, or valid, from the cache.
+
 ### Added
 - `CertSource` tracks through what index its partial paths are complete, and
   `expand_partial_paths` finds only the paths that certificates appended since then make possible,
@@ -25,6 +34,11 @@ see the most recent entry.*
 - `BuildAndValidate::run` expands partial paths after each pass's fetches.
 - "Not usable" is logged only for an OCSP response that leaves the status undetermined, not for a
   verified "revoked" response.
+- The URI blocklist is logged where it will be seen: a URI added to it, and a fetch skipped because
+  of it, are each logged at `warn` (an addition from a failed certificate fetch, at `error` with the
+  failure) with how long the entry has left and where it is kept, and a download folder's blocklist
+  is counted when the fetcher reads it. A failed CRL fetch that adds its URI was logged only at
+  `debug`.
 
 ## [0.2.0-rc.5]
 

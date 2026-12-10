@@ -12,7 +12,7 @@ pub use crate::util::pdv_utilities::{
 };
 
 #[cfg(feature = "remote")]
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 
 #[cfg(feature = "remote")]
 use cms::{content_info::ContentInfo, signed_data::SignedData};
@@ -479,12 +479,19 @@ pub async fn fetch_to_buffer(
         }
     };
 
-    // URIs may be piled up by the caller wiht the start_index used to ignore URIs that were
+    // Where the blocklist is kept, for the messages that say a URI was added to it or skipped
+    // because of it: the caller saves it beside the downloads, or keeps it only for the run.
+    let blocklist_file = path.map(|_| uri_blocklist_file(folder));
+
+    // URIs may be piled up by the caller with the start_index used to ignore URIs that were
     // already processed.
     for target in uris.iter().skip(start_index) {
         // skip targets that have been placed on the blocklist (like URIs from an intranet)
-        if blocklist.contains_key(target) {
-            error!("Skipping due to blocklist: {target}");
+        if let Some(expires_at) = blocklist.get(target) {
+            warn!(
+                "Skipping {target}: on the URI blocklist {}",
+                blocklist_entry_note(*expires_at, blocklist_file.as_deref())
+            );
             continue;
         }
 
@@ -691,8 +698,13 @@ pub async fn fetch_to_buffer(
                 }
             }
             Err(e) => {
-                error!("Failed to process {target} with {}", error_chain(&e));
-                blocklist.insert(target.clone(), now_unix_secs() + blocklist_ttl.as_secs());
+                let expires_at = now_unix_secs() + blocklist_ttl.as_secs();
+                blocklist.insert(target.clone(), expires_at);
+                error!(
+                    "Failed to process {target} with {}; added to the URI blocklist {}",
+                    error_chain(&e),
+                    blocklist_entry_note(expires_at, blocklist_file.as_deref())
+                );
             }
         }
     }

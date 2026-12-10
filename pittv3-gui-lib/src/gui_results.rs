@@ -86,8 +86,6 @@ pub fn RevocationBadge(outcome: RevocationOutcome) -> Element {
         RevocationMethod::OcspNoCheck => "OCSP no-check",
         RevocationMethod::Crl => "CRL",
         RevocationMethod::Ocsp => "OCSP",
-        RevocationMethod::Blocklist => "blocklist",
-        RevocationMethod::Allowlist => "allowlist",
         // Where the answer came from, not just what kind of answer it was. A response the run was
         // given and one it fetched from an AIA are both "OCSP" but say different things about what
         // the run did, and a cached determination examined nothing at all this time. Someone

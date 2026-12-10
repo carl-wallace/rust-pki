@@ -710,8 +710,6 @@ fn revocation_method_text(method: crate::report::RevocationMethod) -> &'static s
         OcspNoCheck => "the OCSP no-check extension",
         Crl => "a CRL",
         Ocsp => "an OCSP response",
-        Blocklist => "a configured blocklist",
-        Allowlist => "a configured allowlist",
         Cache => "a cached determination, not revocation data examined for this path",
         StapledOcsp => "an OCSP response supplied to the run",
         StapledCrl => "a CRL supplied to the run",

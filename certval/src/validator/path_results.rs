@@ -130,12 +130,6 @@ pub static PR_FAILED_CRLS: &str = "cprFailedCrls";
 /// `PR_CRL_ENTRY` is used to retrieve CRL entries used for each item in certification path.
 pub static PR_CRL_ENTRY: &str = "cprCrlEntry";
 
-/// `PR_BLOCKLIST_USAGE` is used to retrieve indicator of blocklist usage for each item in certification path.
-pub static PR_BLOCKLIST_USAGE: &str = "cprBlockListUsage";
-
-/// `PR_ALLOWLIST_USAGE` is used to retrieve indicator of allowlist usage for each item in certification path.
-pub static PR_ALLOWLIST_USAGE: &str = "cprAllowListUsage";
-
 /// `PR_NOCHECK_USAGE` is used to retrieve indicator of no check usage for each item in certification path.
 pub static PR_NOCHECK_USAGE: &str = "cprNoCheckUsage";
 
@@ -327,38 +321,6 @@ impl CertificationPathResults {
     }
 }
 
-cpr_gets_and_sets!(PR_BLOCKLIST_USAGE, Bools);
-impl CertificationPathResults {
-    /// Add a failed OCSP request to list maintained by CertificationPathResults
-    pub fn set_blocklist_usage_for_item(&mut self, pos: usize) {
-        let mut v: Vec<bool> = if let Some(v) = self.get_blocklist_usage() {
-            v
-        } else {
-            return;
-        };
-        if v.len() > pos {
-            v[pos] = true;
-        }
-        self.set_blocklist_usage(v);
-    }
-}
-
-cpr_gets_and_sets!(PR_ALLOWLIST_USAGE, Bools);
-impl CertificationPathResults {
-    /// Add a failed OCSP request to list maintained by CertificationPathResults
-    pub fn set_allowlist_usage_for_item(&mut self, pos: usize) {
-        let mut v: Vec<bool> = if let Some(v) = self.get_allowlist_usage() {
-            v
-        } else {
-            return;
-        };
-        if v.len() > pos {
-            v[pos] = true;
-        }
-        self.set_allowlist_usage(v);
-    }
-}
-
 cpr_gets_and_sets!(PR_NOCHECK_USAGE, Bools);
 cpr_gets_and_sets!(PR_REVOCATION_SOURCE, RevocationSources);
 impl CertificationPathResults {
@@ -393,8 +355,6 @@ impl CertificationPathResults {
     pub fn prepare_revocation_results(&mut self, num_certs: usize) -> Result<()> {
         self.set_nocheck_usage(vec![false; num_certs]);
         self.set_revocation_source(vec![RevocationSource::None; num_certs]);
-        self.set_blocklist_usage(vec![false; num_certs]);
-        self.set_allowlist_usage(vec![false; num_certs]);
         self.set_ocsp_requests(vec![vec![]; num_certs]);
         self.set_ocsp_responses(vec![vec![]; num_certs]);
         self.set_failed_ocsp_requests(vec![vec![]; num_certs]);
@@ -425,8 +385,6 @@ fn check_prepared_results() {
     let mut cpr = CertificationPathResults::default();
     assert!(cpr.prepare_revocation_results(4).is_ok());
     assert_eq!(4, cpr.get_nocheck_usage().unwrap().len());
-    assert_eq!(4, cpr.get_blocklist_usage().unwrap().len());
-    assert_eq!(4, cpr.get_allowlist_usage().unwrap().len());
     assert_eq!(4, cpr.get_ocsp_requests().unwrap().len());
     assert_eq!(4, cpr.get_ocsp_responses().unwrap().len());
     assert_eq!(4, cpr.get_failed_ocsp_requests().unwrap().len());
@@ -441,8 +399,6 @@ fn check_prepared_results() {
     let mut cpr = CertificationPathResults::default();
     assert!(cpr.prepare_revocation_results(0).is_ok());
     assert_eq!(0, cpr.get_nocheck_usage().unwrap().len());
-    assert_eq!(0, cpr.get_blocklist_usage().unwrap().len());
-    assert_eq!(0, cpr.get_allowlist_usage().unwrap().len());
     assert_eq!(0, cpr.get_ocsp_requests().unwrap().len());
     assert_eq!(0, cpr.get_ocsp_responses().unwrap().len());
     assert_eq!(0, cpr.get_failed_ocsp_requests().unwrap().len());
