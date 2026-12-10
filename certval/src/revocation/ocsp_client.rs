@@ -895,7 +895,9 @@ fn process_ocsp_response_internal(
     if !sigverified {
         error!("Signature on OCSPResponse from {uri_to_check} was not verified.");
         cpr.add_failed_ocsp_response(enc_ocsp_resp.to_vec(), result_index);
-        return Err(Error::Unrecognized);
+        return Err(Error::PathValidation(
+            PathValidationStatus::SignatureVerificationFailure,
+        ));
     }
 
     // Enforce the nonce policy on the (now signature-verified) response. `expected_nonce` is set

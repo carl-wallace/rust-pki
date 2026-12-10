@@ -34,6 +34,11 @@ see the most recent entry.*
 - `BuildAndValidate::run` expands partial paths after each pass's fetches.
 - "Not usable" is logged only for an OCSP response that leaves the status undetermined, not for a
   verified "revoked" response.
+- A stapled CRL is tried when the stapled OCSP response for the same certificate leaves its status
+  undetermined, in `check_revocation` and `check_revocation_local`; it was tried only when no
+  response was stapled.
+- An OCSP response whose signature does not verify is reported as
+  `PathValidation(SignatureVerificationFailure)` rather than `Unrecognized`.
 - The URI blocklist is logged where it will be seen: a URI added to it, and a fetch skipped because
   of it, are each logged at `warn` (an addition from a failed certificate fetch, at `error` with the
   failure) with how long the entry has left and where it is kept, and a download folder's blocklist

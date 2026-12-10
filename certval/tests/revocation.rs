@@ -1309,3 +1309,68 @@ fn revocation_cache_lifetime_caps_entries() {
         status_at(&cache, NEXT_UPDATE)
     );
 }
+
+// A stapled OCSP response that cannot settle a certificate's status does not hide a stapled CRL for
+// the same certificate: the CRL is tried next, in both the asynchronous and the local check.
+#[cfg(all(feature = "std", feature = "rsa"))]
+mod stapled_ocsp_then_crl {
+    use certval::*;
+
+    const TA: &[u8] = include_bytes!("examples/harvard.edu/0-ta.der");
+    const CA: &[u8] = include_bytes!("examples/harvard.edu/1.der");
+    const CA_CRL: &[u8] = include_bytes!("examples/harvard.edu/1-crl.crl");
+    const EE: &[u8] = include_bytes!("examples/harvard.edu/2-target.der");
+    const EE_CRL: &[u8] = include_bytes!("examples/harvard.edu/2-crl.crl");
+    const TOI: u64 = 1646567209;
+
+    fn environment() -> PkiEnvironment {
+        let mut pe = PkiEnvironment::new();
+        pe.populate_5280_pki_environment();
+        pe
+    }
+
+    /// Both CRLs stapled, plus an OCSP response for the end entity that does not decode.
+    fn path() -> CertificationPath {
+        let ta = PDVTrustAnchorChoice::try_from(TA).unwrap();
+        let mut ca = PDVCertificate::try_from(CA).unwrap();
+        ca.parse_extensions(EXTS_OF_INTEREST);
+        let mut ee = PDVCertificate::try_from(EE).unwrap();
+        ee.parse_extensions(EXTS_OF_INTEREST);
+        let mut path = CertificationPath::new(ta, vec![ca], ee);
+        path.crls[0] = Some(CA_CRL.to_vec());
+        path.crls[1] = Some(EE_CRL.to_vec());
+        path.ocsp_responses[1] = Some(vec![0x30, 0x00]);
+        path
+    }
+
+    fn settings() -> CertificationPathSettings {
+        let mut cps = CertificationPathSettings::new();
+        cps.set_require_ta_store(false);
+        cps.set_time_of_interest(TimeOfInterest::from_unix_secs(TOI).unwrap());
+        cps.set_check_ocsp_from_aia(false);
+        cps.set_check_crldp_http(false);
+        cps
+    }
+
+    #[tokio::test]
+    async fn an_unusable_stapled_ocsp_response_falls_through_to_the_stapled_crl() {
+        let pe = environment();
+        let path = path();
+        let mut cpr = CertificationPathResults::new();
+        let r = check_revocation(&pe, &settings(), &path, &mut cpr).await;
+        assert!(
+            r.is_ok(),
+            "the stapled CRL should settle the end entity, got {r:?}"
+        );
+        let sources = cpr.get_revocation_source().unwrap();
+        assert_eq!(RevocationSource::StapledCrl, sources[1]);
+
+        let mut cpr = CertificationPathResults::new();
+        let r = check_revocation_local(&pe, &settings(), &path, &mut cpr);
+        assert!(r.is_ok(), "the local check should agree, got {r:?}");
+        assert_eq!(
+            RevocationSource::StapledCrl,
+            cpr.get_revocation_source().unwrap()[1]
+        );
+    }
+}

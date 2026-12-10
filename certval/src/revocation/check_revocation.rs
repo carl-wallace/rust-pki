@@ -61,10 +61,10 @@ use crate::revocation::ocsp_client::check_revocation_ocsp;
 ///   merely skipping a source, so nothing after it runs for that certificate. It is honoured only
 ///   on a certificate that also asserts id-kp-OCSPSigning, the OCSP responder certificate RFC 6960
 ///   4.2.2.2.1 gives it meaning in; elsewhere it is ignored and revocation is checked as usual.
-/// - **stapled OCSP and stapled CRL are alternatives, not a sequence.** The block is entered only
-///   when [`CertificationPath::stapled_rev_info_available`] is true, and a stapled OCSP response
-///   that is present but fails for any reason other than revocation does **not** fall through to a
-///   stapled CRL for the same certificate.
+/// - **stapled OCSP, then stapled CRL.** The block is entered only when
+///   [`CertificationPath::stapled_rev_info_available`] is true. A stapled OCSP response is tried
+///   first; a stapled CRL for the same certificate is tried when there is no response, or when the
+///   response left the status undetermined (unverifiable, not current, about another certificate).
 /// - **local CRLs** — the CRLs `pe.get_crl_candidates` returns are tried newest first, each read
 ///   only when its turn comes: the first that determines `Valid` ends the walk, a revocation aborts,
 ///   and any other error, a failed signature included, is logged before moving to the next-newest.
@@ -192,7 +192,11 @@ pub async fn check_revocation(
                         info!("Failed to determine revocation status using stapled OCSP for certificate issued to {cur_cert_subject} with {e}");
                     }
                 }
-            } else if let Some(Some(crl)) = cp.crls.get(pos) {
+            }
+            // A stapled CRL for the same certificate is tried whenever the stapled OCSP response is
+            // absent or left the status undetermined.
+            if let (RevocationStatusNotDetermined, Some(Some(crl))) = (cur_status, cp.crls.get(pos))
+            {
                 match process_crl(pe, cps, cpr, cur_cert, issuer, pos, crl, None) {
                     Ok(_ok) => {
                         info!("Determined revocation status (valid) using stapled CRL for certificate issued to {cur_cert_subject}");
@@ -407,7 +411,11 @@ pub fn check_revocation_local(
                         }
                     }
                 }
-            } else if let Some(Some(crl)) = cp.crls.get(pos) {
+            }
+            // A stapled CRL for the same certificate is tried whenever the stapled OCSP response is
+            // absent or left the status undetermined.
+            if let (RevocationStatusNotDetermined, Some(Some(crl))) = (cur_status, cp.crls.get(pos))
+            {
                 match process_crl(pe, cps, cpr, cur_cert, issuer, pos, crl, None) {
                     Ok(_ok) => {
                         info!("Determined revocation status (valid) using stapled CRL for certificate issued to {}", cur_cert_subject);
