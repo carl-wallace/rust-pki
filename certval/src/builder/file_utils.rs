@@ -391,7 +391,7 @@ pub(crate) fn now_unix_secs() -> u64 {
 /// messages that report an entry being added or honoured, so a blocklisted URI is never skipped
 /// without saying for how long and how to clear it. `file` is `None` for a blocklist kept in memory
 /// for the run.
-#[cfg(feature = "std")]
+#[cfg(feature = "remote")]
 pub(crate) fn blocklist_entry_note(expires_at: u64, file: Option<&str>) -> String {
     let minutes = expires_at.saturating_sub(now_unix_secs()).div_ceil(60);
     match file {
@@ -641,7 +641,7 @@ fn loads_all_certs_from_pem_bundle() {
 
 // A blocklist entry is reported with the minutes it has left, rounded up so a live entry never
 // reads as zero, and where it is kept, with how to clear it when that is a file.
-#[cfg(feature = "std")]
+#[cfg(feature = "remote")]
 #[test]
 fn blocklist_entry_note_says_how_long_and_where() {
     let in_an_hour = now_unix_secs() + 3600;
