@@ -273,6 +273,9 @@ pub async fn check_revocation(
             }
         }
 
+        if cur_status == RevocationStatusNotDetermined {
+            info!("Revocation status not determined for certificate issued to {cur_cert_subject}");
+        }
         statuses.push(cur_status);
     }
 
@@ -466,6 +469,9 @@ pub fn check_revocation_local(
             }
         }
 
+        if cur_status == RevocationStatusNotDetermined {
+            info!("Revocation status not determined for certificate issued to {cur_cert_subject}");
+        }
         statuses.push(cur_status);
     }
 

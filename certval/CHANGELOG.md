@@ -39,6 +39,8 @@ see the most recent entry.*
   response was stapled.
 - An OCSP response whose signature does not verify is reported as
   `PathValidation(SignatureVerificationFailure)` rather than `Unrecognized`.
+- Revocation checking logs each certificate whose status it could not determine, so a certificate
+  with no revocation data to try is named in the log as well as one whose data was refused.
 - The URI blocklist is logged where it will be seen: a URI added to it, and a fetch skipped because
   of it, are each logged at `warn` (an addition from a failed certificate fetch, at `error` with the
   failure) with how long the entry has left and where it is kept, and a download folder's blocklist
