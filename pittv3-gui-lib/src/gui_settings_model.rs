@@ -4,7 +4,7 @@
 //! [`SettingsModel`] carries one `Option` per setting, where `None` means the setting is absent
 //! from the underlying map (i.e., the certval default applies). [`SettingsModel::from_cps`] and
 //! [`SettingsModel::apply`] translate between the model and a settings map without touching
-//! settings the model does not cover (e.g., `PS_URI_BLOCKLIST_TTL`), so editing a file through the
+//! settings the model does not cover (e.g., `PS_MAX_CRL_FETCH_BYTES`), so editing a file through the
 //! model preserves unknown content. The model is plain data — no UI types — so it is unit-testable
 //! and shared by the desktop and web frontends.
 
@@ -102,6 +102,8 @@ pub struct SettingsModel {
     pub max_aia_sia_certs: Option<u64>,
     /// Timeout in seconds for retrieving one artifact from an AIA or SIA URI
     pub aia_timeout_secs: Option<u64>,
+    /// How long in seconds a URI that failed to fetch stays on the blocklist
+    pub uri_blocklist_ttl_secs: Option<u64>,
 
     // ---- folders and files (desktop-only tab) ----
     /// Folder containing trust anchors
@@ -174,6 +176,8 @@ impl SettingsModel {
             max_aia_sia_certs: present(cps, PS_MAX_AIA_SIA_CERTS)
                 .then(|| cps.get_max_aia_sia_certs()),
             aia_timeout_secs: present(cps, PS_AIA_TIMEOUT).then(|| cps.get_aia_timeout().as_secs()),
+            uri_blocklist_ttl_secs: present(cps, PS_URI_BLOCKLIST_TTL)
+                .then(|| cps.get_uri_blocklist_ttl().as_secs()),
             trust_anchor_folder: cps.get_trust_anchor_folder(),
             certification_authority_folder: cps.get_certification_authority_folder(),
             download_folder: cps.get_download_folder(),
@@ -343,6 +347,12 @@ impl SettingsModel {
         });
         set_or_remove(
             cps,
+            PS_URI_BLOCKLIST_TTL,
+            &self.uri_blocklist_ttl_secs,
+            |c, v| c.set_uri_blocklist_ttl(core::time::Duration::from_secs(v)),
+        );
+        set_or_remove(
+            cps,
             PS_RETRIEVE_FROM_AIA_SIA_HTTP,
             &self.retrieve_from_aia_sia_http,
             |c, v| c.set_retrieve_from_aia_sia_http(v),
@@ -460,6 +470,7 @@ mod tests {
             ocsp_timeout_secs: Some(15),
             max_aia_sia_certs: Some(100),
             aia_timeout_secs: Some(20),
+            uri_blocklist_ttl_secs: Some(600),
             trust_anchor_folder: Some("/tas".to_string()),
             initial_permitted_subtrees: Some(NameConstraintsSettings {
                 dns_name: Some(vec!["example.com".to_string()]),
