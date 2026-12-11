@@ -9,7 +9,7 @@
 //! [`SettingsModel`](crate::gui_settings_model::SettingsModel) on purpose. That type is the format
 //! the CLI's `--settings` argument already reads and the desktop editor already writes, so every
 //! frontend stores, exports and imports the same artifact instead of inventing a private encoding.
-//! Round-tripping through it also preserves settings the form does not surface (`PS_URI_BLOCKLIST_TTL`,
+//! Round-tripping through it also preserves settings the form does not surface (`PS_MAX_CRL_FETCH_BYTES`,
 //! for instance), which a model-shaped store would silently drop.
 //!
 //! This module is Dioxus-free.

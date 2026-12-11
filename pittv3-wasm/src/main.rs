@@ -21,7 +21,9 @@ use pittv3_gui_lib::gui_end_entity::EndEntityGroup;
 use pittv3_gui_lib::gui_help::HelpView;
 use pittv3_gui_lib::gui_inspect::InspectReportView;
 use pittv3_gui_lib::gui_results::ResultsView;
-use pittv3_gui_lib::gui_settings::{Capabilities, EditSettings, TimeOfInterestRow};
+use pittv3_gui_lib::gui_settings::{
+    Capabilities, EditSettings, TimeOfInterestNotice, TimeOfInterestRow,
+};
 use pittv3_gui_lib::gui_settings_model::SettingsModel;
 use pittv3_gui_lib::gui_shell::AppShell;
 use pittv3_gui_lib::gui_uri_check::{SelfSignedLine, UriCheckIntro, UriCheckResults};
@@ -2527,6 +2529,15 @@ fn App() -> Element {
                             }
                         }
 
+                        TimeOfInterestNotice {
+                            value: settings().time_of_interest,
+                            onclear: move |_| {
+                                settings.write().time_of_interest = None;
+                                if let Err(e) = persist_settings(&settings()) {
+                                    settings_status.set(e);
+                                }
+                            },
+                        }
                         div { class: "controls center-row",
                             button {
                                 class: "validate-button",

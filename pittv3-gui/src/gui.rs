@@ -34,7 +34,7 @@ use pittv3_gui_lib::gui_results::ResultLine;
 use pittv3_gui_lib::gui_results::{ResultsView, RunEvent};
 use pittv3_gui_lib::gui_rows::now_as_unix_epoch;
 use pittv3_gui_lib::gui_rows::{BrowseRow, CheckboxRow, PathListRow};
-use pittv3_gui_lib::gui_settings::{EditSettingsFile, TimeOfInterestRow};
+use pittv3_gui_lib::gui_settings::{EditSettingsFile, TimeOfInterestNotice, TimeOfInterestRow};
 use pittv3_gui_lib::gui_shell::AppShell;
 use pittv3_gui_lib::gui_uri_check::{SelfSignedLine, UriCheckIntro, UriCheckResults};
 use pittv3_gui_lib::gui_utils::{
@@ -2820,6 +2820,10 @@ pub(crate) fn App() -> Element {
                                         span { class: "hint", "{s_rev_cache_status}" }
                                     }
                                 }
+                            }
+                            TimeOfInterestNotice {
+                                value: edited_toi(&s_time_of_interest()),
+                                onclear: move |_| set_edited_toi(s_time_of_interest, None),
                             }
                             RunButton {
                                 running: s_running(),

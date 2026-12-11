@@ -111,6 +111,44 @@ fn CapabilityNotice(message: String) -> Element {
     }
 }
 
+/// Says, beside a run button, that the run will judge against a pinned time of interest rather than
+/// run time, with a button that clears it. Renders nothing when no time is pinned.
+///
+/// A past time pinned once and forgotten is easy to miss in the row that holds it, and its effect
+/// reads as a fault: CRLs and OCSP responses issued after that time are not used, so revocation
+/// comes back undetermined with nothing on the run saying why. This puts the time where the run is
+/// started, in both frontends.
+#[component]
+pub fn TimeOfInterestNotice(value: Option<u64>, onclear: EventHandler<()>) -> Element {
+    let Some(text) = time_of_interest_notice(value) else {
+        return rsx! {};
+    };
+    rsx! {
+        div { class: "controls center-row",
+            span { class: "hint capability-notice", "{text}" }
+            button {
+                r#type: "button",
+                title: "Clears the time of interest, so runs judge against the time each one starts. This is the default.",
+                onclick: move |_| onclear.call(()),
+                "Use now (default)"
+            }
+        }
+    }
+}
+
+/// What [`TimeOfInterestNotice`] says for `value`, or `None` when it shows nothing: no time pinned,
+/// or one the row already reports as unusable (a run refuses it before starting).
+fn time_of_interest_notice(value: Option<u64>) -> Option<String> {
+    match value? {
+        0 => Some("Validity dates will not be checked: the time of interest is 0.".to_string()),
+        secs => time_of_interest_from_secs(secs).ok().map(|toi| {
+            format!(
+                "Validating as of {toi}, not now. CRLs and OCSP responses issued after that time are not used, so revocation status may be undetermined."
+            )
+        }),
+    }
+}
+
 /// Table row for the time of interest: the epoch value, a Now button, and a human-readable picker
 /// mirroring it. An empty value clears the override, which means "the time of the run".
 ///
@@ -259,17 +297,19 @@ fn BoolRow(
     }
 }
 
-/// Table row with a labeled numeric input; an empty value clears the override
+/// Table row with a labeled numeric input; an empty value clears the override. `title` is the
+/// label's tooltip, for a setting whose label cannot say what it does.
 #[component]
 fn NumberRow(
     label: &'static str,
     value: Option<u64>,
     placeholder: String,
     onchange: EventHandler<Option<u64>>,
+    #[props(default)] title: String,
 ) -> Element {
     let display = value.map(|v| v.to_string()).unwrap_or_default();
     rsx! {
-        div { class: "label-cell",
+        div { title, class: "label-cell",
             label { "{label}: " }
         }
         div { class: "field",
@@ -1003,6 +1043,13 @@ pub fn EditSettings(
                             placeholder: "10",
                             onchange: move |v| model.write().aia_timeout_secs = v,
                         }
+                        NumberRow {
+                            label: "Failed URI blocklist (seconds)",
+                            value: m.uri_blocklist_ttl_secs,
+                            placeholder: "3600",
+                            title: "A URI that failed to answer (certificate, CRL or OCSP) is skipped until this many seconds have passed, so repeated runs do not wait on it again. Applies to URIs that fail from now on; each listed URI keeps the time it was given. Removing it, or blocklist.json, from the download folder retries it sooner.",
+                            onchange: move |v| model.write().uri_blocklist_ttl_secs = v,
+                        }
                     }
                 },
                 SettingsTab::Folders => rsx! {
@@ -1181,5 +1228,46 @@ pub fn EditSettingsFile(
             on_reload,
             on_dirty_change,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nothing is said when no time is pinned, which is run time and the default.
+    #[test]
+    fn no_notice_without_a_pinned_time() {
+        assert_eq!(time_of_interest_notice(None), None);
+    }
+
+    /// A pinned time is named, with the consequence that makes it worth noticing: revocation
+    /// information issued after it is not used.
+    #[test]
+    fn a_pinned_time_is_named_with_its_effect_on_revocation() {
+        // 2026-04-23T00:00:00Z, the date in the report that prompted this.
+        let text = time_of_interest_notice(Some(1_776_902_400)).unwrap();
+        assert!(text.contains("2026-04-23"), "{text}");
+        assert!(text.contains("not now"), "{text}");
+        assert!(
+            text.contains("revocation status may be undetermined"),
+            "{text}"
+        );
+    }
+
+    /// Zero turns validity checking off rather than naming 1970.
+    #[test]
+    fn zero_says_validity_is_not_checked() {
+        let text = time_of_interest_notice(Some(0)).unwrap();
+        assert!(text.contains("will not be checked"), "{text}");
+    }
+
+    /// A value no run can use is left to the row, which says why.
+    #[test]
+    fn an_unusable_value_is_left_to_the_row() {
+        assert_eq!(
+            time_of_interest_notice(Some(MAX_TIME_OF_INTEREST_SECS + 1)),
+            None
+        );
     }
 }
