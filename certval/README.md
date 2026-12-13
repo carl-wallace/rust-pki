@@ -79,10 +79,16 @@ application. `std` and `revocation` do not enable the bundled backend.
 ### Application-provided cryptography
 
 Without `rustcrypto`, `populate_5280_pki_environment` still installs RFC 5280 path
-validation and OID lookup. The application must register its hashing and
-signature-verification callbacks with `add_calculate_hash_callback` and the appropriate
-`add_verify_signature_*_callback` methods. An operation with no matching callback returns
-`Error::Unrecognized`; validation does not skip the operation.
+validation and OID lookup. Certificate-path, CRL, and OCSP verification use the callback
+registered with `add_verify_signature_message_callback`. Register
+`add_calculate_hash_callback` for operations that need application-provided hashing.
+Digest and context callbacks serve their respective APIs; they do not automatically
+adapt message verification to those APIs.
+
+When callback dispatch is needed, no matching callback returns `Error::Unrecognized`.
+Certificate-path validation reports signature-verification failures as
+`PathValidation(SignatureVerificationFailure)`. A configured signature cache can satisfy
+an already verified input before dispatch; otherwise verification requires a provider.
 
 Feature selection also changes the public API: `certval::util::crypto` and its re-exported
 bundled functions, including `calculate_hash_rust_crypto`,

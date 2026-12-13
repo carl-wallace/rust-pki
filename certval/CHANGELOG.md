@@ -27,7 +27,13 @@ see the most recent entry.*
   line, not a claim of backward compatibility for every existing feature combination.
 - `certval::util::crypto` and its re-exported bundled functions are available only with
   `rustcrypto`. Callers importing those functions must retain that feature or migrate their
-  imports and callback registration. Missing provider callbacks return `Error::Unrecognized`.
+  imports and callback registration. Direct dispatch without a matching callback returns
+  `Error::Unrecognized`; certificate-path signature-verification failures are reported as
+  `PathValidation(SignatureVerificationFailure)`. Existing signature-cache hits can satisfy
+  verification before callback dispatch.
+- External providers register a message-verification callback for certificate paths,
+  CRLs, and OCSP, plus a hashing callback as needed. Digest and context callbacks do not
+  automatically adapt message verification to those APIs.
 - `rsa`, `eddsa`, and `pqc` each enable `rustcrypto`; `sha1_sig` enables it through `rsa`.
   Cargo's additive feature resolution can also enable the bundled backend through another
   dependency on the same resolved package. Disabling defaults for one dependency does not
