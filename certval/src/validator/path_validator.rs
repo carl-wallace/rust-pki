@@ -1011,11 +1011,15 @@ pub fn enforce_trust_anchor_constraints(
     //anchor and contains a pathLenConstraint value, set the
     //max_path_length state variable equal to the pathLenConstraint
     //value from the basic constraints extension.
-    let pl = get_path_length_constraint_from_trust_anchor(ta.decoded())?;
-
-    let old_val = mod_cps.get_initial_path_length_constraint();
-    if old_val > pl {
-        mod_cps.set_initial_path_length_constraint(pl);
+    if let Some(pl) = get_path_length_constraint_from_trust_anchor(ta.decoded())? {
+        // A TrustAnchorInfo can express a u32 limit. Values above u8::MAX cannot tighten the
+        // caller's u8 initial limit; do not narrow them into an unrelated smaller constraint.
+        if let Ok(pl) = u8::try_from(pl) {
+            let old_val = mod_cps.get_initial_path_length_constraint();
+            if old_val > pl {
+                mod_cps.set_initial_path_length_constraint(pl);
+            }
+        }
     }
 
     //o  If name constraints are associated with the trust anchor, set the
@@ -1561,6 +1565,75 @@ mod tests {
             enforce_trust_anchor_constraints(&cps, &ta_bad).map(|_| ()),
             ENCODING_ERROR
         );
+    }
+
+    #[test]
+    fn trust_anchor_path_length_only_reduces_an_explicit_limit() {
+        use der::Encode;
+        use x509_cert::ext::pkix::BasicConstraints;
+
+        let original = include_bytes!("../../tests/examples/TrustAnchorRootCertificate.crt");
+        for (initial, anchor_limit, expected) in [
+            (None, None, PS_MAX_PATH_LENGTH_CONSTRAINT),
+            (Some(32), None, 32),
+            (Some(32), Some(0), 0),
+            (Some(32), Some(4), 4),
+            (Some(4), Some(32), 4),
+        ] {
+            let bc = BasicConstraints {
+                ca: true,
+                path_len_constraint: anchor_limit,
+            }
+            .to_der()
+            .unwrap();
+            let encoded = with_extension(original, ID_CE_BASIC_CONSTRAINTS, true, &bc);
+            let anchor = PDVTrustAnchorChoice::try_from(encoded.as_slice()).unwrap();
+            let mut cps = CertificationPathSettings::new();
+            cps.set_enforce_trust_anchor_constraints(true);
+            if let Some(initial) = initial {
+                cps.set_initial_path_length_constraint(initial);
+            }
+
+            let effective = enforce_trust_anchor_constraints(&cps, &anchor).unwrap();
+            assert_eq!(effective.get_initial_path_length_constraint(), expected);
+        }
+    }
+
+    #[test]
+    fn trust_anchor_path_length_preserves_wide_trust_anchor_info_limits() {
+        use der::asn1::OctetString;
+        use x509_cert::anchor::{CertPathControls, TrustAnchorInfo};
+        use x509_cert::certificate::{CertificateInner, Raw};
+
+        let cert = CertificateInner::<Raw>::from_der(include_bytes!(
+            "../../tests/examples/TrustAnchorRootCertificate.crt"
+        ))
+        .unwrap();
+        let mut cps = CertificationPathSettings::new();
+        cps.set_enforce_trust_anchor_constraints(true);
+        cps.set_initial_path_length_constraint(32);
+
+        for (anchor_limit, expected) in [(None, 32), (Some(1), 1), (Some(256), 32)] {
+            let info = TrustAnchorInfo {
+                version: Default::default(),
+                pub_key: cert.tbs_certificate().subject_public_key_info().clone(),
+                key_id: OctetString::new(vec![1]).unwrap(),
+                ta_title: None,
+                cert_path: Some(CertPathControls {
+                    ta_name: cert.tbs_certificate().subject().clone(),
+                    certificate: Some(cert.clone()),
+                    policy_set: None,
+                    policy_flags: None,
+                    name_constr: None,
+                    path_len_constraint: anchor_limit,
+                }),
+                extensions: None,
+                ta_title_lang_tag: None,
+            };
+            let anchor = PDVTrustAnchorChoice::try_from(TrustAnchorChoice::TaInfo(info)).unwrap();
+            let effective = enforce_trust_anchor_constraints(&cps, &anchor).unwrap();
+            assert_eq!(effective.get_initial_path_length_constraint(), expected);
+        }
     }
 }
 
