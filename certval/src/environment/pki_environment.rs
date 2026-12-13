@@ -1085,9 +1085,16 @@ impl PkiEnvironment {
     /// `verify_signature_message_rust_crypto`), including algorithms selected by `rsa`, `eddsa`
     /// and `pqc`.
     ///
-    /// Without `rustcrypto`, applications must register their own crypto callbacks through
-    /// [`Self::add_calculate_hash_callback`] and the `add_verify_signature_*_callback` methods.
-    /// An operation for which no callback is registered returns [`Error::Unrecognized`].
+    /// Without `rustcrypto`, certificate-path, CRL, and OCSP verification use an application
+    /// callback registered with [`Self::add_verify_signature_message_callback`]. Register
+    /// [`Self::add_calculate_hash_callback`] for operations that need application-provided hashing.
+    /// Digest and context callbacks serve their respective APIs; they do not automatically adapt
+    /// message verification to those APIs.
+    ///
+    /// When dispatch is needed, no matching callback returns [`Error::Unrecognized`]. Certificate-path
+    /// validation reports signature-verification failures as
+    /// `PathValidation(SignatureVerificationFailure)`. A configured signature cache can satisfy an
+    /// already verified input before callback dispatch.
     ///
     /// This function assumes that [`oid_lookup`] is either present due to [`PkiEnvironment::default`] creation
     /// or that it has been deliberately removed or replaced by the caller but will add oid_lookup if
