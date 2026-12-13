@@ -60,6 +60,7 @@ fn validate(der_ee: &[u8]) -> (certval::Result<()>, CertificationPathResults) {
     (r, cpr)
 }
 
+#[cfg(feature = "rustcrypto")]
 #[test]
 fn wildcard_leaf_is_not_within_an_excluded_dns_subtree() {
     let ee = include_bytes!("examples/dns_name_constraints/ee-wildcard.der");

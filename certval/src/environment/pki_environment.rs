@@ -51,11 +51,14 @@ use crate::source::ta_source::{
 };
 use crate::PathValidationStatus::RevocationStatusNotDetermined;
 use crate::{
-    environment::pki_environment_traits::*, path_settings::*, util::crypto::*, util::error::*,
+    environment::pki_environment_traits::*, path_settings::*, util::error::*,
     util::pdv_utilities::oid_lookup, validate_path_rfc5280, CertSource, CertificationPath,
     CertificationPathResults, PDVCertificate, PDVTrustAnchorChoice, SubjectNameAndKey,
     TimeOfInterest,
 };
+
+#[cfg(feature = "rustcrypto")]
+use crate::util::crypto::*;
 
 #[cfg(feature = "pqc")]
 use crate::util::{
@@ -1076,20 +1079,27 @@ impl PkiEnvironment {
     /// `populate_5280_pki_environment` populates a default [`PkiEnvironment`] instance with a default set of callback
     /// functions specified.
     ///
-    /// The following callbacks are added:
-    /// - [`validate_path_rfc5280`]
-    /// - [`calculate_hash_rust_crypto`]
-    /// - [`verify_signature_digest_rust_crypto`]
-    /// - [`verify_signature_message_rust_crypto`]
+    /// Path validation through [`validate_path_rfc5280`] is always added. With the default
+    /// `rustcrypto` feature, this also adds the bundled hashing and signature-verification
+    /// callbacks (`calculate_hash_rust_crypto`, `verify_signature_digest_rust_crypto`, and
+    /// `verify_signature_message_rust_crypto`), including algorithms selected by `rsa`, `eddsa`
+    /// and `pqc`.
+    ///
+    /// Without `rustcrypto`, applications must register their own crypto callbacks through
+    /// [`Self::add_calculate_hash_callback`] and the `add_verify_signature_*_callback` methods.
+    /// An operation for which no callback is registered returns [`Error::Unrecognized`].
     ///
     /// This function assumes that [`oid_lookup`] is either present due to [`PkiEnvironment::default`] creation
     /// or that it has been deliberately removed or replaced by the caller but will add oid_lookup if
     /// OID lookup support is absent.
     pub fn populate_5280_pki_environment(&mut self) {
         self.add_validate_path_callback(validate_path_rfc5280);
-        self.add_calculate_hash_callback(calculate_hash_rust_crypto);
-        self.add_verify_signature_digest_callback(verify_signature_digest_rust_crypto);
-        self.add_verify_signature_message_callback(verify_signature_message_rust_crypto);
+        #[cfg(feature = "rustcrypto")]
+        {
+            self.add_calculate_hash_callback(calculate_hash_rust_crypto);
+            self.add_verify_signature_digest_callback(verify_signature_digest_rust_crypto);
+            self.add_verify_signature_message_callback(verify_signature_message_rust_crypto);
+        }
         if self.oid_lookups.is_empty() {
             self.add_oid_lookup(oid_lookup);
         }

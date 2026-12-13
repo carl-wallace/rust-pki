@@ -6,6 +6,8 @@
 //! one role. The middle case is what a hardware-backed implementation needs, since a handle to a
 //! module or a cache of key objects cannot live in a function pointer.
 
+#![cfg(feature = "rustcrypto")]
+
 use certval::*;
 use spki::AlgorithmIdentifierOwned;
 use std::sync::{

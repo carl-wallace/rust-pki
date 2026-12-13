@@ -227,6 +227,7 @@ mod tests {
         assert_eq!(pdv_cert.locator(), Some(filename));
     }
 
+    #[cfg(feature = "rustcrypto")]
     #[test]
     fn test_pdv_certificate_explicit_default_field_signature_verification() {
         use crate::{

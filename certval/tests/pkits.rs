@@ -1,5 +1,7 @@
 //! Contains top-level code to run PKITS test cases
 
+#![cfg(feature = "rustcrypto")]
+
 // Not all PKITS test cases are run in all scenarios. The following describes where and why test
 // cases are omitted and.
 //

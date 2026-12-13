@@ -1768,6 +1768,7 @@ fn not_self_signed_key_type_mismatch() {
 }
 
 // A P-256 key cannot produce the P-384 signature this intermediate carries.
+#[cfg(feature = "rustcrypto")]
 #[test]
 fn not_self_signed_curve_mismatch() {
     let der = include_bytes!("../../tests/examples/self_signed/p256_key_p384_signed.der");

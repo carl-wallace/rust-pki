@@ -6,6 +6,19 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 and are retained as history. None was published to crates.io. For what the crate does now,
 see the most recent entry.*
 
+## [Unreleased]
+
+### Added
+- A default-enabled `rustcrypto` feature for the bundled hashing and signature-verification
+  callbacks. Applications can disable default features and register their own callbacks without
+  compiling the bundled signature implementations. Existing users of `default-features = false`
+  can enable `rustcrypto` explicitly to retain the bundled callbacks; `rsa`, `eddsa`, and `pqc`
+  also enable it.
+
+### Changed
+- RSA minimum-key-size policy applies independently of the signature provider. The PKCS #1
+  public-key format parser remains available without the bundled RSA arithmetic.
+
 ## [0.2.0-rc.6] - 2026-12-11
 
 ### Removed
