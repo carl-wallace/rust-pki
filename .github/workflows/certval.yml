@@ -57,11 +57,43 @@ jobs:
   # configuration separately so Cargo feature unification cannot hide a bundled implementation.
   test-external-crypto:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        rust:
+          - 1.89.0 # MSRV
+          - stable
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      # Keep these commands scoped to certval. A workspace consumer can enable
+      # rustcrypto and compile the provider-only integration tests out entirely.
+      - name: Check provider-only feature isolation
+        run: |
+          features="$(cargo tree -p certval --no-default-features --features std,revocation --depth 0 --prefix none --format '{f}')"
+          if [[ ",${features}," == *",rustcrypto,"* ]]; then
+            echo "::error::Provider-only tests unexpectedly enable rustcrypto"
+            exit 1
+          fi
+          # The real test verifier is a dev-dependency. It must not add bundled
+          # signature arithmetic to the library's production dependency graph.
+          normal_dependencies="$(cargo tree -p certval --no-default-features --features std,revocation --edges normal --prefix none --format '{p}')"
+          while read -r dependency_name dependency_details; do
+            case "$dependency_name" in
+              p256|p384|p521|ecdsa|rsa|ed25519-dalek|ml-dsa|slh-dsa)
+                echo "::error::Unexpected bundled dependency: $dependency_name"
+                exit 1
+                ;;
+            esac
+          done <<< "$normal_dependencies"
       - run: cargo test -p certval --no-default-features --lib --tests
       - run: cargo test -p certval --no-default-features --features std,revocation --lib --tests
+      # Verify both compatibility entry points without other workspace packages
+      # supplying features. These targets use local fixtures for callback and
+      # path behavior, including when the default remote feature is enabled.
+      - run: cargo test -p certval --test calculate_hash_interface --test path_validator
+      - run: cargo test -p certval --no-default-features --features rustcrypto --test calculate_hash_interface --test path_validator
       - run: cargo doc -p certval --no-default-features --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
