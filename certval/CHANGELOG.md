@@ -10,14 +10,30 @@ see the most recent entry.*
 
 ### Added
 - A default-enabled `rustcrypto` feature for the bundled hashing and signature-verification
-  callbacks. Applications can disable default features and register their own callbacks without
-  compiling the bundled signature implementations. Existing users of `default-features = false`
-  can enable `rustcrypto` explicitly to retain the bundled callbacks; `rsa`, `eddsa`, and `pqc`
-  also enable it.
+  callbacks. Applications can omit it and register their own callbacks while retaining
+  format parsers and internal identifier/cache hashing.
 
 ### Changed
-- RSA minimum-key-size policy applies independently of the signature provider. The PKCS #1
-  public-key format parser remains available without the bundled RSA arithmetic.
+- RSA minimum-key-size policy applies independently of the signature provider and the
+  `rsa` feature. The PKCS #1 public-key format parser remains available without bundled
+  RSA arithmetic; the configured minimum for trust-anchor and intermediate CA signing
+  keys is still enforced with an external provider.
+
+### Compatibility and migration
+- Ordinary default-feature builds retain the bundled callback behavior. Existing
+  `default-features = false` consumers that relied on those callbacks **must explicitly
+  enable `rustcrypto`** or provide their own hashing and signature-verification callbacks.
+  This is an intentional feature-specific API and behavior change in the pre-1.0 release
+  line, not a claim of backward compatibility for every existing feature combination.
+- `certval::util::crypto` and its re-exported bundled functions are available only with
+  `rustcrypto`. Callers importing those functions must retain that feature or migrate their
+  imports and callback registration. Missing provider callbacks return `Error::Unrecognized`.
+- `rsa`, `eddsa`, and `pqc` each enable `rustcrypto`; `sha1_sig` enables it through `rsa`.
+  Cargo's additive feature resolution can also enable the bundled backend through another
+  dependency on the same resolved package. Disabling defaults for one dependency does not
+  guarantee its exclusion from the final graph.
+- See the README's provider-selection examples for default builds, explicit bundled
+  callbacks with defaults disabled, and application-provided callbacks.
 
 ## [0.2.0-rc.6] - 2026-12-11
 

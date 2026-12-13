@@ -34,23 +34,77 @@ The certval library provides feature gates that enable varying levels of support
 - `eddsa` enables use of the Ed25519 algorithm. Ed25519 support is not enabled by default.
 - `sha1_sig` enables verification of `sha1WithRSAEncryption` signatures. It implies `rsa` and is not enabled by default.
 
+### Selecting a cryptographic provider
+
+Ordinary default-feature builds retain the bundled callbacks: `default` includes
+`remote`, `webpki`, and `rustcrypto`, and `populate_5280_pki_environment` installs the
+bundled hashing and signature-verification callbacks. RSA, Ed25519, and post-quantum
+signature implementations remain opt-in.
+
+**Migration is required for existing `default-features = false` consumers that relied
+on the bundled callbacks.** Add `rustcrypto` to their feature list, retaining any
+other features they already select. Previously these callbacks were available without
+an explicit backend feature. This is an intentional feature-specific API and behavior
+change in the pre-1.0 release line; compatibility of ordinary default builds does not
+make every existing feature combination backward compatible.
+
+The following manifest alternatives use a local checkout containing this unreleased
+change. Use the corresponding release or source dependency when adopting it.
+
+Ordinary defaults, including the bundled backend:
+
+```toml
+[dependencies]
+certval = { path = "../rust-pki/certval" }
+```
+
+A no-std consumer retaining the bundled hashing and ECDSA callbacks explicitly:
+
+```toml
+[dependencies]
+certval = { path = "../rust-pki/certval", default-features = false, features = ["rustcrypto"] }
+```
+
+An application supplying its own callbacks, with local revocation support and filesystem
+utilities:
+
+```toml
+[dependencies]
+certval = { path = "../rust-pki/certval", default-features = false, features = ["std", "revocation"] }
+```
+
+Omit `std` from the last example when filesystem utilities are not needed in a no-std
+application. `std` and `revocation` do not enable the bundled backend.
+
 ### Application-provided cryptography
 
-Applications that supply their own `PkiEnvironment` hashing and signature-verification callbacks
-can omit `rustcrypto` to avoid the bundled signature implementations and their arithmetic
-dependencies. Use `default-features = false` with `features = ["revocation"]` for local
-revocation support, adding `std` if filesystem utilities are needed.
+Without `rustcrypto`, `populate_5280_pki_environment` still installs RFC 5280 path
+validation and OID lookup. The application must register its hashing and
+signature-verification callbacks with `add_calculate_hash_callback` and the appropriate
+`add_verify_signature_*_callback` methods. An operation with no matching callback returns
+`Error::Unrecognized`; validation does not skip the operation.
 
-`populate_5280_pki_environment` still installs RFC 5280 path validation and OID lookup in this
-configuration. Register the application's crypto callbacks with `add_calculate_hash_callback`
-and the appropriate `add_verify_signature_*_callback` methods. Without a matching provider,
-cryptographic operations return `Error::Unrecognized`; validation does not skip signatures.
+Feature selection also changes the public API: `certval::util::crypto` and its re-exported
+bundled functions, including `calculate_hash_rust_crypto`,
+`verify_signature_digest_rust_crypto`, and `verify_signature_message_rust_crypto`, are
+available only with `rustcrypto`. The callback traits and registration methods remain
+available for an external provider. Existing direct imports of bundled functions must
+retain the feature or migrate to application-provided callbacks.
 
-This configuration retains format parsers, hashing used internally for identifiers and caches,
-and the PKCS #1 public-key parser used to enforce RSA key-size policy. It does not select a trust
-store or change path, certificate, or revocation policy. Cargo features are additive: another
-dependency enabling `rustcrypto`, `rsa`, `eddsa` or `pqc` enables the bundled implementations for
-that resolved certval package too.
+The `rsa`, `eddsa`, and `pqc` features each imply `rustcrypto`; `sha1_sig` implies it
+through `rsa`. These features select bundled algorithm implementations. An external
+provider's ability to verify an RSA signature does not itself require enabling `rsa`.
+Cargo features are additive: another dependency enabling default features, `rustcrypto`,
+`rsa`, `eddsa`, or `pqc` for the same resolved certval package can re-enable the bundled
+backend. `default-features = false` on one dependency is not a global exclusion.
+
+The external-provider configuration retains ASN.1 and public-key format parsers, hashing
+used internally for identifiers and caches, and the PKCS #1 public-key parser. The
+configured `PS_MIN_RSA_MODULUS_BITS` check for trust-anchor and intermediate CA signing
+keys applies independently of the signature provider and the `rsa` feature; omitting
+bundled RSA arithmetic does not disable that policy. Trust-anchor selection and the
+application's certificate and revocation settings remain separate from provider
+selection.
 
 ## Not Supported
 

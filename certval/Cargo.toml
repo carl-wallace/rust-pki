@@ -92,6 +92,9 @@ rustls-pki-types = {version = "1.15.1", default-features = false, optional = tru
 schannel = { version = "0.1.29", optional = true }
 
 [dev-dependencies]
+# A real application-supplied verifier for provider-only tests. This does not enable
+# certval's rustcrypto feature or install any of its bundled callbacks.
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"] }
 hex-literal = "1.1.0"
 tempfile = "3.27.0"
 tokio-test = "0.4.5"
