@@ -46,9 +46,9 @@ use x509_cert::{
 };
 
 use crate::{
-    environment::pki_environment::PkiEnvironment, name_constraints_set::UID,
-    path_settings::PS_MAX_PATH_LENGTH_CONSTRAINT, pdv_certificate::*, pdv_extension::*,
-    pdv_trust_anchor::PDVTrustAnchorChoice, util::error::*, util::pdv_alg_oids::*, TimeOfInterest,
+    environment::pki_environment::PkiEnvironment, name_constraints_set::UID, pdv_certificate::*,
+    pdv_extension::*, pdv_trust_anchor::PDVTrustAnchorChoice, util::error::*,
+    util::pdv_alg_oids::*, TimeOfInterest,
 };
 
 /// `is_self_signed_with_buffer` reports whether the public key in the parsed certificate verifies the
@@ -496,38 +496,35 @@ pub(crate) fn get_inhibit_policy_mapping_from_trust_anchor(
 
 /// `get_path_length_constraint_from_trust_anchor` returns the value from basic constraints extension in
 /// TA certificate for certificate CHOICE, the value from CertPathControls for TrustAnchorInfo CHOICE or
-/// [`PS_MAX_PATH_LENGTH_CONSTRAINT`] is no constraint is asserted.
+/// `None` when no constraint is asserted. The caller's initial path-length limit remains independent.
 pub(crate) fn get_path_length_constraint_from_trust_anchor(
     ta: &TrustAnchorChoice<Raw>,
-) -> Result<u8> {
+) -> Result<Option<u32>> {
     match ta {
         TrustAnchorChoice::Certificate(cert) => {
             if let Some(extensions) = &cert.tbs_certificate().extensions() {
                 let i = extensions.iter();
                 for ext in i {
                     if ID_CE_BASIC_CONSTRAINTS == ext.extn_id {
-                        let bc_result = BasicConstraints::from_der(ext.extn_value.as_bytes());
-                        if let Ok(bc) = bc_result {
-                            if let Some(pl) = bc.path_len_constraint {
-                                return Ok(pl);
-                            }
-                        }
+                        let bc = BasicConstraints::from_der(ext.extn_value.as_bytes()).map_err(
+                            |_| Error::PathValidation(PathValidationStatus::EncodingError),
+                        )?;
+                        return Ok(bc.path_len_constraint.map(u32::from));
                     }
                 }
             }
         }
         TrustAnchorChoice::TaInfo(tai) => {
-            if let Some(cert_path) = &tai.cert_path {
-                if let Some(len) = cert_path.path_len_constraint {
-                    return Ok(len as u8);
-                }
-            }
+            return Ok(tai
+                .cert_path
+                .as_ref()
+                .and_then(|cert_path| cert_path.path_len_constraint));
         }
         _ => {
             return Err(Error::Unrecognized);
         }
     }
-    Ok(PS_MAX_PATH_LENGTH_CONSTRAINT)
+    Ok(None)
 }
 
 #[allow(dead_code)]
