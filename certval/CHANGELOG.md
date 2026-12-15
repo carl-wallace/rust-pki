@@ -6,6 +6,13 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 and are retained as history. None was published to crates.io. For what the crate does now,
 see the most recent entry.*
 
+## [Unreleased]
+
+### Fixed
+- Trust-anchor constraint enforcement preserves the caller's initial path-length limit when the
+  anchor asserts none, and applies `TrustAnchorInfo` limits without truncating their `u32` values.
+  Explicit anchor limits can still tighten the caller's limit; the default remains 15.
+
 ## [0.2.0-rc.6] - 2026-12-11
 
 ### Removed
