@@ -9,6 +9,7 @@ use x509_cert::*;
 
 use self::certificate::{CertificateInner, Raw};
 
+#[cfg(feature = "rustcrypto")]
 #[test]
 fn prehash_required() {
     let enc_ca_cert = include_bytes!("examples/prehash_ca.der");
@@ -297,6 +298,7 @@ fn a_path_across_two_stores_is_found_once_they_are_merged() {
     assert_eq!(paths_with(&mut pe, merged), 1);
 }
 
+#[cfg(feature = "rustcrypto")]
 #[test]
 fn denies_self_signed_ee() {
     // This test deliberately drives the forbid_self_signed_ee guard, which the library correctly

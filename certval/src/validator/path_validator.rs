@@ -351,48 +351,42 @@ pub fn check_key_sizes(
     cp: &CertificationPath,
     cpr: &mut CertificationPathResults,
 ) -> Result<()> {
-    #[cfg(feature = "rsa")]
-    {
-        let min = usize::from(cps.get_min_rsa_modulus_bits());
-        if min == 0 {
-            return Ok(());
-        }
-        // failure_index uses the trust-anchor-first convention of PR_FAILURE_INDEX
-        let mut check =
-            |spki: &spki::SubjectPublicKeyInfoOwned, failure_index: u32| -> Result<()> {
-                match rsa_modulus_bits(spki) {
-                    Some(bits) if bits < min => {
-                        info!("RSA key of {bits} bits is shorter than the {min}-bit minimum");
-                        cpr.set_validation_status(PathValidationStatus::InsufficientKeySize);
-                        cpr.set_failure_index(failure_index);
-                        Err(Error::PathValidation(
-                            PathValidationStatus::InsufficientKeySize,
-                        ))
-                    }
-                    _ => Ok(()),
-                }
-            };
-        check(
-            get_subject_public_key_info_from_trust_anchor(cp.trust_anchor.decoded()),
-            0,
-        )?;
-        for (pos, ca_cert) in cp.intermediates.iter().enumerate() {
-            check(
-                ca_cert
-                    .decoded()
-                    .tbs_certificate()
-                    .subject_public_key_info(),
-                pos as u32 + 1,
-            )?;
-        }
+    let min = usize::from(cps.get_min_rsa_modulus_bits());
+    if min == 0 {
+        return Ok(());
     }
-    #[cfg(not(feature = "rsa"))]
-    let _ = (cps, cp, cpr);
+    // Policy is independent of which provider verifies RSA signatures.
+    // failure_index uses the trust-anchor-first convention of PR_FAILURE_INDEX
+    let mut check = |spki: &spki::SubjectPublicKeyInfoOwned, failure_index: u32| -> Result<()> {
+        match rsa_modulus_bits(spki) {
+            Some(bits) if bits < min => {
+                info!("RSA key of {bits} bits is shorter than the {min}-bit minimum");
+                cpr.set_validation_status(PathValidationStatus::InsufficientKeySize);
+                cpr.set_failure_index(failure_index);
+                Err(Error::PathValidation(
+                    PathValidationStatus::InsufficientKeySize,
+                ))
+            }
+            _ => Ok(()),
+        }
+    };
+    check(
+        get_subject_public_key_info_from_trust_anchor(cp.trust_anchor.decoded()),
+        0,
+    )?;
+    for (pos, ca_cert) in cp.intermediates.iter().enumerate() {
+        check(
+            ca_cert
+                .decoded()
+                .tbs_certificate()
+                .subject_public_key_info(),
+            pos as u32 + 1,
+        )?;
+    }
     Ok(())
 }
 
 /// The length in bits of an RSA key's modulus, or None for a key that is not RSA or does not decode.
-#[cfg(feature = "rsa")]
 fn rsa_modulus_bits(spki: &spki::SubjectPublicKeyInfoOwned) -> Option<usize> {
     if spki.algorithm.oid != RSA_ENCRYPTION && spki.algorithm.oid != ID_RSASSA_PSS {
         return None;

@@ -30,7 +30,7 @@ rust-version = "1.89"
 # not a difference of opinion between the validators.
 pittv3-lib = { path = "../pittv3-lib", default-features = false }
 # For PDVCertificate, which is what CertSummary is built from.
-certval = { path = "../certval", default-features = false }
+certval = { path = "../certval", default-features = false, features = ["rustcrypto"] }
 # A CAPI revocation result names the CRL it came from by handing back the encoded CRL; decoding it
 # here keeps the issuer name rendered the same way every other name in the report is.
 x509-cert = { version = "0.3.0", default-features = false }

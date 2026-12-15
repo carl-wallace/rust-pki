@@ -34,17 +34,19 @@ der = { version="0.8.3", features = ["alloc", "ber", "derive", "flagset", "oid"]
 base64ct = { version="1.8.3", default-features = false, features = ["alloc"] }
 spki = { version = "0.8.1", default-features = false, features = ["alloc"] }
 pem-rfc7468 = { version="1.0.0", features = ["alloc"]}
-signature = { version = "3.0.0" }
+signature = { version = "3.0.0", optional = true }
 
 pkiprocmacros = { path = "../pkiprocmacros", version = "0.1.2" }
 
-ecdsa = {version = "0.17.0", default-features = false, features = ["der"]}
-p256 = {version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"]}
-p384 = {version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"]}
-p521 = {version = "0.14.1", default-features = false, features = ["ecdsa", "pkcs8"]}
+ecdsa = {version = "0.17.0", default-features = false, features = ["der"], optional = true}
+p256 = {version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"], optional = true}
+p384 = {version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"], optional = true}
+p521 = {version = "0.14.1", default-features = false, features = ["ecdsa", "pkcs8"], optional = true}
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize", "pkcs8"], optional = true }
 rsa = {version = "0.10.0", default-features = false, optional=true, features = ["encoding", "pkcs1v15"]}
-pkcs1 = {version = "0.8.0", default-features = false, optional = true}
+# RSA key-size policy needs the ASN.1 public-key format even when an application provides
+# signature verification. This format parser does not pull in RSA arithmetic.
+pkcs1 = {version = "0.8.0", default-features = false}
 # SHA-1: OCSP request CertIDs (revocation), webpki-roots trust anchors' key identifiers (webpki), and
 # sha1WithRSAEncryption signatures (sha1_sig). Nothing else uses it.
 sha1 = {version = "0.11.0", default-features = false, optional = true}
@@ -90,6 +92,9 @@ rustls-pki-types = {version = "1.15.1", default-features = false, optional = tru
 schannel = { version = "0.1.29", optional = true }
 
 [dev-dependencies]
+# A real application-supplied verifier for provider-only tests. This does not enable
+# certval's rustcrypto feature or install any of its bundled callbacks.
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"] }
 hex-literal = "1.1.0"
 tempfile = "3.27.0"
 tokio-test = "0.4.5"
@@ -103,25 +108,27 @@ tokio = { version = "1.52.3", features = ["full", "macros", "time", "rt-multi-th
 #   - std adds file-based utilities (including graph building) and support for multi-threading (no revocation support)
 #   - revocation,std adds revocation support alongside file-based utilities and support for multi-threading
 #   - remote adds support for dynamic path building, CRL fetching and OCSP
-# Default is set to be the most all encompassing (i.e., remote,webpki).
+# Default also includes the bundled RustCrypto callbacks. Without rustcrypto, callers register
+# their own hashing and signature-verification callbacks on PkiEnvironment.
 # webpki can be paired with any other feature and simply adds a means of initializing a TaSource from the webpki-roots crate
 [features]
-default = ["remote", "webpki"]
+default = ["remote", "webpki", "rustcrypto"]
+rustcrypto = ["dep:ecdsa", "dep:p256", "dep:p384", "dep:p521", "dep:signature"]
 # Gates code across the crate (~30 cfg(feature = "revocation") sites), and sha1 for OCSP CertIDs. It
 # used to carry dep:spin, which moved to an unconditional dependency when the caches that need a lock
 # stopped being revocation-gated -- see util/lock.rs.
 revocation = ["dep:sha1"]
 std = ["dep:walkdir", "dep:serde_json", "serde/rc", "der/std"]
 remote = ["revocation", "std", "reqwest", "dep:getrandom"]
-pqc = ["ml-dsa", "sha3", "slh-dsa", "dep:pkcs1"]
+pqc = ["rustcrypto", "ml-dsa", "sha3", "slh-dsa"]
 webpki = ["dep:webpki-roots", "dep:rustls-pki-types", "dep:sha1"]
 # Reads Microsoft CryptoAPI system certificate stores into a TaSource or CertSource, and offers a
 # CertVector that writes to one. Windows-only in effect: the dependency is target-gated and the code
 # is cfg(windows), so enabling this elsewhere is inert rather than an error. Implies std, which the
 # store adapters use for io::Error and which every Windows target has anyway.
 capi = ["dep:schannel", "std"]
-rsa = ["dep:rsa", "dep:pkcs1"]
-eddsa = ["dep:ed25519-dalek"]
+rsa = ["rustcrypto", "dep:rsa"]
+eddsa = ["rustcrypto", "dep:ed25519-dalek"]
 # SHA-1 RSA signatures (sha1WithRSAEncryption), for certificates still in service that use them.
 sha1_sig = ["rsa", "dep:sha1", "sha1/oid"]
 

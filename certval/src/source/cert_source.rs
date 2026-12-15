@@ -1301,9 +1301,9 @@ impl CertSource {
     /// Existing paths are not revisited. They were found under the time of interest in force then,
     /// so a path through a certificate that has since expired is kept, and is refused when a path
     /// through it is validated, as for the paths a store was serialized with. After the trust
-    /// anchors registered on `pe` change, call [`clear_paths`](Self::clear_paths) first: partial
-    /// paths start at the anchors, and this cannot see that they changed. With no partial paths
-    /// found yet, this finds all of them.
+    /// anchors registered on `pe` change, use [`find_all_partial_paths`](Self::find_all_partial_paths)
+    /// instead: partial paths start at the anchors, and this cannot see that they changed. With no
+    /// partial paths found yet, this finds all of them.
     pub fn expand_partial_paths(&mut self, pe: &PkiEnvironment, cps: &CertificationPathSettings) {
         let start = self.paths_complete_up_to;
         let end = self.certs.len();
