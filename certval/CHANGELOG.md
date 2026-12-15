@@ -8,6 +8,11 @@ see the most recent entry.*
 
 ## [Unreleased]
 
+### Fixed
+- Trust-anchor constraint enforcement preserves the caller's initial path-length limit when the
+  anchor asserts none, and applies `TrustAnchorInfo` limits without truncating their `u32` values.
+  Explicit anchor limits can still tighten the caller's limit; the default remains 15.
+
 ### Added
 - A default-enabled `rustcrypto` feature for the bundled hashing and signature-verification
   callbacks. Applications can omit it and register their own callbacks while retaining
