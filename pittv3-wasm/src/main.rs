@@ -1775,9 +1775,12 @@ fn App() -> Element {
             }
         }
 
-        // The retrieval budget is per click rather than per step, so a chase that spent it does not
-        // leave a revocation retrieval to discover the same limit again.
-        let mut budget = FetchBudget::new();
+        // Chasing certificates spends a budget of its own and retrieving revocation data a fresh
+        // one after it, each at the full limits: a chase that follows every URI a bridge leads to
+        // can spend all it has, and sharing left the paths it found with revocation undetermined
+        // for want of budget rather than of data. A refusal from the service carries over, since
+        // its window outlasts the click.
+        let mut chase_budget = FetchBudget::new();
 
         // Uploaded revocation data goes in before the tier is consulted, so it reaches BOTH tiers.
         // A no-network run has no other way to obtain any, and a retrieving run must not go
@@ -1841,7 +1844,7 @@ fn App() -> Element {
                     return;
                 };
                 let mut fetcher =
-                    RelayCertificateFetcher::new(&mut budget, Some(cps.get_aia_timeout()));
+                    RelayCertificateFetcher::new(&mut chase_budget, Some(cps.get_aia_timeout()));
                 validate_prepared_fetching(
                     &mut prepared,
                     &cps,
@@ -1856,6 +1859,7 @@ fn App() -> Element {
             }
 
             if cps.get_check_revocation_status() {
+                let mut budget = chase_budget.next_phase();
                 // Harvested from the paths the environment builds now, so the distribution points
                 // retrieved are the ones on the paths that will be validated. The source is cloned
                 // out rather than borrowed because it is shared by clone and the retrieval that

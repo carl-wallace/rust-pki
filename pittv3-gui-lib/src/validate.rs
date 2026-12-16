@@ -478,10 +478,12 @@ fn assemble(
     // root program is the first shipped store of that shape: it publishes roots and no
     // intermediates, so the only certificate such a run holds is the target's, and anything
     // issued below a root has nothing to chain through. The remedy differs by frontend, so this
-    // names what is missing and leaves obtaining it to the caller.
+    // names what is missing and leaves obtaining it to the caller. It says what the inputs held
+    // rather than what the run will have: a run that chases adds intermediates after this is
+    // written, and the note has to stay true when it does.
     if cert_source.is_empty() {
         out.push(info(
-            "No intermediate CA certificates are available: a target issued below a trust anchor \
+            "No intermediate CA certificates were supplied: a target issued below a trust anchor \
              needs its issuers uploaded or retrieved before a path can be built"
                 .to_string(),
         ));

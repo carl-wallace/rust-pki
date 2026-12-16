@@ -230,6 +230,16 @@ impl FetchBudget {
         FetchBudget::default()
     }
 
+    /// Returns a full budget for the next phase of the same run, keeping a refusal this one met:
+    /// the window the service asked for outlasts a click, so every request the next phase made
+    /// would be refused too.
+    pub fn next_phase(&self) -> Self {
+        FetchBudget {
+            rate_limited: self.rate_limited,
+            ..FetchBudget::default()
+        }
+    }
+
     /// Reports whether another retrieval is permitted.
     fn available(&self) -> bool {
         self.rate_limited.is_none() && self.fetches > 0 && self.bytes > 0
@@ -788,9 +798,9 @@ pub async fn retrieve_ocsp(
 
 /// certval's [`CertificateFetcher`] over the relay, for a [`BuildAndValidate`] run in the browser.
 ///
-/// One per Validate click, spending that click's [`FetchBudget`] -- the same one the revocation
-/// retrieval that follows spends, so a run that chased its budget away does not find out again
-/// there. Remembers every URI it has fetched, because certval forgets them between runs and a
+/// One per Validate click, spending a [`FetchBudget`] of its own: revocation retrieval gets a fresh
+/// one afterwards (see [`FetchBudget::next_phase`]), so a chase that follows every URI it is led to
+/// cannot leave the paths it found without revocation data. Remembers every URI it has fetched, because certval forgets them between runs and a
 /// click is a run per target. Once the budget is spent or the service refuses this client, it says
 /// so once and adds nothing more, which ends the run: certval stops when a fetch adds nothing.
 ///

@@ -10,10 +10,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use log::debug;
-
 use certval::{
-    collect_uris_from_aia_and_sia, parse_cert, CertificationPathSettings, RevocationCache,
+    CertFile, CertSource, CertVector, CertificateFetcher, CertificationPathSettings,
+    PkiEnvironment, RevocationCache,
 };
 // The fold half of a retrieving run is shared with the browser rather than kept here: the two tiers
 // have to agree about what a retrieved body contained, and the surest way for them to agree is for
@@ -22,7 +21,8 @@ use pittv3_gui_lib::retrieval::{
     add_crl, candidate_certificates_in, harvest_revocation_work, insert_status_response,
 };
 use pittv3_gui_lib::validate::{
-    prepare_validation_with_crypto, validate_prepared, PreparedValidation,
+    prepare_validation_with_crypto, validate_prepared, validate_prepared_fetching,
+    PreparedValidation,
 };
 use pittv3_lib::report::{RevocationStatus, TargetReport, ValidationReport};
 use pittv3_relay::{ChaseBudget, FetchRequest, Relay};
@@ -76,10 +76,10 @@ impl ValidationOutcome {
 /// Validates the certificates in `input`.
 ///
 /// The run is: check the request against the caps, sanitize the settings, assemble the trust
-/// material, prepare the environment, validate. When nothing validated and the deployment permits
-/// chasing, authority and subject information access URIs are followed and the environment is
-/// prepared again with what came back -- deliberately as a second attempt rather than interleaved
-/// with path building, since preparing is the expensive step and most runs never need the retry.
+/// material, prepare the environment, validate. When the deployment permits chasing, certval
+/// follows the authority and subject information access URIs of each target that is not yet
+/// settled while it builds, through the relay, and builds again through what comes back -- added
+/// to the prepared environment, so nothing is prepared twice.
 ///
 /// Revocation status is determined where the certificates say how: the shared path's
 /// `check_revocation` consults a registered CRL source and the responses stapled into a path, and
@@ -108,53 +108,21 @@ pub async fn validate(state: &ServiceState, input: ValidationInput) -> Validatio
         None => None,
     };
 
-    let mut cas = input.cas.clone();
-    // One budget for the request, shared by everything it retrieves. `ChaseBudgetLimits` bounds
-    // "a sequence of retrievals serving one user-visible operation", and a validation is one of
-    // those however many times it retrieves within it: chasing certificates and then fetching the
-    // revocation data for the paths that chase made possible is one operation, not two.
-    let mut budget = ChaseBudget::new(state.config.chase_budget.clone());
-    let (targets, mut lines) = run(
+    // Chasing certificates has a budget of its own, at the configured limits, and so does retrieving
+    // revocation data (see `run`). Sharing one let a chase that followed every URI a bridge leads to
+    // spend it all, so the paths it found came back with revocation undetermined for want of budget
+    // rather than of data. Finding every path is the point of chasing, so it is the sharing that
+    // goes.
+    let mut chase_budget = ChaseBudget::new(state.config.chase_budget.clone());
+    let (targets, lines, revocation_spend) = run(
         state,
         &input,
         store,
-        &cas,
         &settings,
         &mut notes,
-        &mut budget,
+        &mut chase_budget,
     )
     .await;
-    let mut targets = targets;
-
-    let chased = state.config.allow_dynamic_build && !anything_validated(&targets);
-    if chased {
-        let seeds = input
-            .targets
-            .iter()
-            .chain(input.cas.iter())
-            .cloned()
-            .collect::<Vec<(String, Vec<u8>)>>();
-        let fetches_before = budget.fetches();
-        let added = chase(&state.relay, &mut budget, &seeds, &mut cas, &mut notes).await;
-        if added > 0 {
-            notes.push(format!(
-                "retrieved {added} certificate(s) in {} fetch(es) and validated again",
-                budget.fetches() - fetches_before
-            ));
-            let (retried, retry_lines) = run(
-                state,
-                &input,
-                store,
-                &cas,
-                &settings,
-                &mut notes,
-                &mut budget,
-            )
-            .await;
-            targets = retried;
-            lines = retry_lines;
-        }
-    }
 
     notes.extend(lines);
     let toi = time_of_interest(&settings);
@@ -166,16 +134,27 @@ pub async fn validate(state: &ServiceState, input: ValidationInput) -> Validatio
     ValidationOutcome {
         report,
         notes,
-        // Read off the budget the whole request shared, which is the whole of what it retrieved.
-        spend: Spend::from(&budget),
+        // Both budgets, which together are the whole of what the request retrieved.
+        spend: {
+            let chased = Spend::from(&chase_budget);
+            Spend {
+                retrievals: chased.retrievals + revocation_spend.retrievals,
+                bytes: chased.bytes + revocation_spend.bytes,
+            }
+        },
     }
 }
 
-/// Prepares an environment, retrieves the revocation data the paths through it call for, and
-/// validates every target against it. Returns the reports and the notes worth keeping: everything
+/// Prepares an environment, chases the certificates its targets lead to when the deployment permits
+/// it, retrieves the revocation data the paths through it call for, and validates every target
+/// against it. Returns the reports and the notes worth keeping: everything
 /// preparation had to say, since that is where a run explains why it has no trust material, and the
 /// complaints from validation, since its progress lines say nothing the report does not already
 /// carry.
+///
+/// Chasing spends `chase_budget`. Revocation retrieval spends a budget of its own, at the same
+/// limits, started when that retrieval starts so the time a chase took is not taken from it; what it
+/// spent is returned for the request's charge.
 ///
 /// Asynchronous only for the retrieval in the middle. Preparing and validating are the same
 /// synchronous calls the browser makes, which is what keeps the two tiers from disagreeing.
@@ -183,20 +162,19 @@ async fn run(
     state: &ServiceState,
     input: &ValidationInput,
     store: Option<(&str, &[u8], &[u8])>,
-    cas: &[(String, Vec<u8>)],
     settings: &CertificationPathSettings,
     notes: &mut Vec<String>,
-    budget: &mut ChaseBudget,
-) -> (Vec<TargetReport>, Vec<String>) {
+    chase_budget: &mut ChaseBudget,
+) -> (Vec<TargetReport>, Vec<String>, Spend) {
     // A cache per request rather than one shared by the service: determinations are facts about
     // certificates and would be sound to share, but requests arrive under settings of their own --
     // including a time of interest -- and a shared cache would have to be cleared against all of
     // them. Scoping it here keeps a request's answers derived under that request's settings.
     let rev_cache = Arc::new(RevocationCache::new());
-    let (prepared, mut lines) = match prepare_validation_with_crypto(
+    let (mut prepared, mut lines) = match prepare_validation_with_crypto(
         store,
         &input.trust_anchors,
-        cas,
+        &input.cas,
         settings,
         Some(&rev_cache),
         &state.config.crypto,
@@ -215,12 +193,47 @@ async fn run(
                     .iter()
                     .map(|l| l.text.clone())
                     .collect::<Vec<String>>(),
+                Spend::default(),
             )
         }
     };
 
+    // Before revocation retrieval, so the revocation work comes from the paths what was chased made
+    // possible. The reports are discarded: the run validates again once revocation data is in.
+    if state.config.allow_dynamic_build {
+        let mut fetcher = RelayCertificateFetcher::new(&state.relay, chase_budget);
+        validate_prepared_fetching(
+            &mut prepared,
+            settings,
+            &input.targets,
+            input.validate_all,
+            false,
+            &mut fetcher,
+        )
+        .await;
+        let (added, fetch_notes) = fetcher.finish();
+        notes.extend(fetch_notes);
+        if added > 0 {
+            notes.push(format!(
+                "retrieved {added} certificate(s) in {} fetch(es)",
+                chase_budget.fetches()
+            ));
+        }
+    }
+
+    let mut revocation_spend = Spend::default();
     if state.config.fetch_revocation_data && settings.get_check_revocation_status() {
-        retrieve_revocation_data(state, &prepared, input, settings, notes, budget).await;
+        let mut revocation_budget = ChaseBudget::new(state.config.chase_budget.clone());
+        retrieve_revocation_data(
+            state,
+            &prepared,
+            input,
+            settings,
+            notes,
+            &mut revocation_budget,
+        )
+        .await;
+        revocation_spend = Spend::from(&revocation_budget);
     }
 
     let (targets, validation_lines) =
@@ -231,7 +244,7 @@ async fn run(
             .filter(|l| l.class == "err")
             .map(|l| l.text.clone()),
     );
-    (targets, lines)
+    (targets, lines, revocation_spend)
 }
 
 /// Retrieves the revocation data the certificates on the paths this environment builds call for:
@@ -392,71 +405,79 @@ async fn retrieve_revocation_data(
     added + responses
 }
 
-/// Reports whether any target produced a path that validated, which is what decides whether a
-/// chase is worth attempting.
-fn anything_validated(targets: &[TargetReport]) -> bool {
-    targets.iter().any(|t| {
-        t.paths
-            .iter()
-            .any(|p| p.error.is_none() && p.status == Some(certval::PathValidationStatus::Valid))
-    })
+/// certval's [`CertificateFetcher`] over this service's relay, spending the request's budget.
+///
+/// Remembers every URI it has fetched, because certval forgets them between runs and a request is a
+/// run per target. Once the budget is exhausted it says so once and adds nothing more, which ends
+/// the run: certval stops when a fetch adds nothing. A URI that fails is a note rather than an
+/// error, since one broken repository should not end a search other URIs may yet complete, and a
+/// certificate the pool already holds is not added again.
+struct RelayCertificateFetcher<'a> {
+    relay: &'a Relay,
+    budget: &'a mut ChaseBudget,
+    fetched: BTreeSet<String>,
+    stopped: bool,
+    added: usize,
+    notes: Vec<String>,
 }
 
-/// Follows the authority and subject information access URIs named by `seeds`, and by whatever they
-/// lead to, adding the certificates retrieved to `cas` and returning how many were added.
-///
-/// The loop stops when a round retrieves nothing new -- a round that produced only certificates
-/// already in hand cannot produce new URIs next time around -- or when a budget is exhausted. A
-/// path found within budget is a good answer and no path found within budget is an incomplete search
-/// rather than an error.
-async fn chase(
-    relay: &Relay,
-    budget: &mut ChaseBudget,
-    seeds: &[(String, Vec<u8>)],
-    cas: &mut Vec<(String, Vec<u8>)>,
-    notes: &mut Vec<String>,
-) -> usize {
-    let mut retrieved = BTreeSet::new();
-    let mut added = 0;
-
-    loop {
-        let mut uris = vec![];
-        for (name, der) in seeds.iter().chain(cas.iter()) {
-            match parse_cert(der, name) {
-                Ok(cert) => collect_uris_from_aia_and_sia(&cert, &mut uris),
-                // Debug-formatted: the name is the client's own label and may carry newlines.
-                Err(e) => debug!("Skipped {name:?} while harvesting URIs: {e:?}"),
-            }
+impl<'a> RelayCertificateFetcher<'a> {
+    fn new(relay: &'a Relay, budget: &'a mut ChaseBudget) -> Self {
+        RelayCertificateFetcher {
+            relay,
+            budget,
+            fetched: BTreeSet::new(),
+            stopped: false,
+            added: 0,
+            notes: vec![],
         }
-        uris.retain(|uri| !retrieved.contains(uri));
-        if uris.is_empty() {
-            return added;
-        }
+    }
 
-        let mut added_this_round = 0;
+    /// How many certificates the fetching added, and what it had to say.
+    fn finish(self) -> (usize, Vec<String>) {
+        (self.added, self.notes)
+    }
+}
+
+impl CertificateFetcher for RelayCertificateFetcher<'_> {
+    async fn fetch(
+        &mut self,
+        _pe: &PkiEnvironment,
+        uris: &[String],
+        cert_source: &mut CertSource,
+    ) -> certval::Result<()> {
+        let mut added: Vec<Vec<u8>> = vec![];
         for uri in uris {
-            if let Err(exhausted) = budget.check() {
-                notes.push(format!("stopped retrieving: {exhausted}"));
-                return added;
+            if self.stopped {
+                break;
             }
-            retrieved.insert(uri.clone());
+            if self.fetched.contains(uri) {
+                continue;
+            }
+            if let Err(exhausted) = self.budget.check() {
+                self.notes.push(format!("stopped retrieving: {exhausted}"));
+                self.stopped = true;
+                break;
+            }
+            self.fetched.insert(uri.clone());
 
             let request = FetchRequest {
-                max_response_bytes: Some(budget.remaining_bytes()),
-                timeout: Some(budget.remaining_time()),
+                max_response_bytes: Some(self.budget.remaining_bytes()),
+                timeout: Some(self.budget.remaining_time()),
                 ..FetchRequest::get(uri.clone())
             };
-            let response = match relay.fetch(&request).await {
+            let response = match self.relay.fetch(&request).await {
                 Ok(r) => r,
                 Err(e) => {
-                    budget.spend(e.bytes_read());
-                    notes.push(format!("could not retrieve {uri}: {e}"));
+                    self.budget.spend(e.bytes_read());
+                    self.notes.push(format!("could not retrieve {uri}: {e}"));
                     continue;
                 }
             };
-            budget.spend(response.body.len() as u64);
+            self.budget.spend(response.body.len() as u64);
             if response.status != 200 {
-                notes.push(format!("{uri} answered with status {}", response.status));
+                self.notes
+                    .push(format!("{uri} answered with status {}", response.status));
                 continue;
             }
 
@@ -464,20 +485,23 @@ async fn chase(
                 .into_iter()
                 .enumerate()
             {
-                if cas.iter().any(|(_, existing)| *existing == der) {
-                    continue;
+                let held = added.contains(&der)
+                    || cert_source
+                        .certs()
+                        .iter()
+                        .flatten()
+                        .any(|c| c.as_bytes() == der.as_slice());
+                if !held {
+                    self.added += 1;
+                    added.push(der.clone());
+                    cert_source.push(CertFile {
+                        filename: format!("{uri}#{index}"),
+                        bytes: der,
+                    });
                 }
-                cas.push((format!("{uri}#{index}"), der));
-                added += 1;
-                added_this_round += 1;
             }
         }
-
-        // A round that retrieved only certificates already in hand cannot produce new URIs next
-        // time around, so stopping here avoids a pass that reharvests the same set.
-        if added_this_round == 0 {
-            return added;
-        }
+        Ok(())
     }
 }
 
