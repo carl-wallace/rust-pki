@@ -65,7 +65,8 @@ pub struct Spend {
 }
 
 impl From<&pittv3_relay::ChaseBudget> for Spend {
-    /// Reads what a budget recorded. A request shares one, so its totals are the request's.
+    /// Reads what a budget recorded. A validation keeps two, one for chasing and one for
+    /// revocation data, and is charged their sum.
     fn from(budget: &pittv3_relay::ChaseBudget) -> Self {
         Spend {
             retrievals: budget.fetches() as u64,

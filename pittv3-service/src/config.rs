@@ -220,7 +220,8 @@ pub struct ServiceConfig {
     pub policy: NetworkPolicy,
     /// Bounds on a single retrieval.
     pub fetch_budget: FetchBudget,
-    /// Bounds on the retrievals one request may make in total.
+    /// Bounds on the retrievals one request may make for each purpose: a validation applies them
+    /// once to chasing certificates and again to retrieving revocation data.
     pub chase_budget: ChaseBudgetLimits,
     /// Caps applied to a request as it is accepted.
     pub limits: RequestLimits,

@@ -478,10 +478,12 @@ fn assemble(
     // root program is the first shipped store of that shape: it publishes roots and no
     // intermediates, so the only certificate such a run holds is the target's, and anything
     // issued below a root has nothing to chain through. The remedy differs by frontend, so this
-    // names what is missing and leaves obtaining it to the caller.
+    // names what is missing and leaves obtaining it to the caller. It says what the inputs held
+    // rather than what the run will have: a run that chases adds intermediates after this is
+    // written, and the note has to stay true when it does.
     if cert_source.is_empty() {
         out.push(info(
-            "No intermediate CA certificates are available: a target issued below a trust anchor \
+            "No intermediate CA certificates were supplied: a target issued below a trust anchor \
              needs its issuers uploaded or retrieved before a path can be built"
                 .to_string(),
         ));
@@ -647,6 +649,56 @@ pub fn validate_prepared_retaining(
     (reports, out, retained)
 }
 
+/// As [`validate_prepared_retaining`], fetching through `fetcher` the AIA and SIA URIs a target
+/// that is not yet settled leads to, and building again through what comes back.
+///
+/// What is fetched is added to `prepared`'s certificate source, with the partial paths through it
+/// found, so it serves every later target and every later run against this preparation. Each target
+/// is a run of its own, and certval does not fetch a URI twice within a run but does across runs;
+/// a fetcher that should not is one that remembers what it fetched.
+///
+/// When anything was added, [`PreparedValidation::built_graph`] is serialized again from the source
+/// as it now stands, whether or not preparation built one: the pool is no longer the store it was
+/// prepared from, and an export has to carry what was fetched for a replay to build the same paths.
+pub async fn validate_prepared_fetching(
+    prepared: &mut PreparedValidation,
+    cps: &CertificationPathSettings,
+    ees: &[(String, Vec<u8>)],
+    validate_all: bool,
+    retain: bool,
+    fetcher: &mut impl CertificateFetcher,
+) -> (Vec<TargetReport>, Vec<ResultLine>, Vec<RetainedPath>) {
+    let pool_size = |pe: &PkiEnvironment| pe.certificate_source().map_or(0, CertSource::len);
+    let pool_before = pool_size(&prepared.pe);
+    let mut out = vec![];
+    let mut reports = vec![];
+    let mut retained = vec![];
+    for (name, bytes) in ees {
+        let sink = retain.then_some(&mut retained);
+        let (report, lines) = validate_target_fetching(
+            &mut prepared.pe,
+            cps,
+            name,
+            bytes,
+            validate_all,
+            &prepared.ocsp,
+            sink,
+            fetcher,
+        )
+        .await;
+        out.extend(lines);
+        if let Some(r) = report {
+            reports.push(r);
+        }
+    }
+    if pool_size(&prepared.pe) > pool_before {
+        if let Some(source) = prepared.pe.certificate_source() {
+            prepared.built_graph = source.serialize(CertificationPathBuilderFormats::Cbor).ok();
+        }
+    }
+    (reports, out, retained)
+}
+
 /// Reports a target for which the builder produced no candidate path, carrying the diagnosis of
 /// why. The environment is queried here rather than at display time because it holds the trust
 /// material the run actually used, which is the thing the answer turns on.
@@ -739,10 +791,10 @@ fn staple_ocsp(path: &mut CertificationPath, ocsp: &OcspResponses) {
 /// Staples the run's OCSP responses into each path just before certval validates it, and notes the
 /// moment it did.
 ///
-/// [`BuildAndValidate::run_local`] calls the stapler immediately before validating a path and the
-/// observer immediately after, and times nothing itself (it builds without `std`, so without a
-/// clock). The time between the two is the time spent stapling, validating and checking
-/// revocation, which is what a path's duration has always reported here.
+/// [`BuildAndValidate`] calls the stapler immediately before validating a path and the observer
+/// immediately after, and without `std` times nothing itself (there is no clock). The time between
+/// the two is the time spent stapling, validating and checking revocation, which is what a path's
+/// duration has always reported here.
 struct OcspStapler<'a> {
     ocsp: &'a OcspResponses,
     path_start: &'a Cell<Instant>,
@@ -769,6 +821,48 @@ struct TargetReporter<'a> {
     invalid: usize,
     no_paths: Option<String>,
     rejected: Option<String>,
+}
+
+impl<'a> TargetReporter<'a> {
+    fn new(
+        path_start: &'a Cell<Instant>,
+        retain: Option<&'a mut Vec<RetainedPath>>,
+        ee_name: &'a str,
+        target: &PDVCertificate,
+    ) -> Self {
+        TargetReporter {
+            path_start,
+            retain,
+            ee_name,
+            out: vec![info(format!(
+                "Building and validating path(s) for {} ({})",
+                ee_name,
+                target.decoded().tbs_certificate().subject()
+            ))],
+            path_reports: vec![],
+            valid: 0,
+            invalid: 0,
+            no_paths: None,
+            rejected: None,
+        }
+    }
+}
+
+// The run that fetches reports through the asynchronous observer, and records nothing differently.
+// `no_paths` may be reported on a pass before a fetch let a later pass find paths; it is read only
+// when no path was ever reported, so a stale one says nothing.
+impl BuildObserver for TargetReporter<'_> {
+    async fn path(&mut self, pe: &PkiEnvironment, record: &PathRecord<'_>) {
+        LocalBuildObserver::path(self, pe, record);
+    }
+
+    fn no_paths(&mut self, pe: &PkiEnvironment, target: usize, error: Option<&Error>) {
+        LocalBuildObserver::no_paths(self, pe, target, error);
+    }
+
+    fn rejected(&mut self, target: usize, error: &Error) {
+        LocalBuildObserver::rejected(self, target, error);
+    }
 }
 
 impl LocalBuildObserver for TargetReporter<'_> {
@@ -837,98 +931,48 @@ impl LocalBuildObserver for TargetReporter<'_> {
     }
 }
 
-/// Builds and validates certification path(s) for a single target certificate against a fully
-/// prepared [`PkiEnvironment`](certval::PkiEnvironment), returning a structured report for the
-/// target (absent when the certificate could not be parsed) along with displayable notes.
-///
-/// certval's [`BuildAndValidate::run_local`] builds, folds in trust anchor constraints, validates,
-/// checks revocation and decides when the target is settled -- at the first path that validates or
-/// finds the target revoked, or after every path when `validate_all` is set -- by the same rules the
-/// desktop and command line runs follow; this records what it reports.
-///
-/// Revocation status is determined for a path that otherwise validates, when the settings ask for
-/// it, from data the caller has already supplied: revocation data stapled into the path and any
-/// CRL source registered in the environment. Nothing is fetched here. A path whose status cannot be
-/// determined from that data comes back as `RevocationStatusNotDetermined`, which the target rollup
-/// reports as valid-except-revocation-undetermined rather than as an outright failure
-fn validate_target(
+/// Reads a target for [`validate_target`] and [`validate_target_fetching`], or says why it could
+/// not be read.
+fn parse_target(ee_name: &str, ee: &[u8]) -> core::result::Result<PDVCertificate, String> {
+    match maybe_pem(ee) {
+        Ok(der) => parse_cert(&der, ee_name)
+            .map_err(|e| format!("Failed to parse certificate {ee_name}: {e:?}")),
+        Err(_) => Err(format!(
+            "Failed to parse {ee_name}: the file is not DER, PEM or base64"
+        )),
+    }
+}
+
+/// The outcome for a target [`parse_target`] could not read.
+fn parse_failure(ee_name: &str, reason: String) -> (Option<TargetReport>, Vec<ResultLine>) {
+    (
+        Some(no_path_reason_report(
+            ee_name,
+            None,
+            TargetStatus::ParseError,
+            reason.clone(),
+        )),
+        vec![err(reason)],
+    )
+}
+
+/// The [`StopAt`] that `validate_all` asks for.
+fn stop_at(validate_all: bool) -> StopAt {
+    match validate_all {
+        true => StopAt::Exhausted,
+        false => StopAt::FirstValid,
+    }
+}
+
+/// Turns what `reporter` recorded of a run over `target` into the target's report and notes, for
+/// [`validate_target`] and [`validate_target_fetching`].
+fn finish_target(
     pe: &PkiEnvironment,
     cps: &CertificationPathSettings,
     ee_name: &str,
-    ee: &[u8],
-    validate_all: bool,
-    ocsp: &OcspResponses,
-    retain: Option<&mut Vec<RetainedPath>>,
+    target: &PDVCertificate,
+    reporter: TargetReporter<'_>,
 ) -> (Option<TargetReport>, Vec<ResultLine>) {
-    let mut out = vec![];
-    let toi = cps.get_time_of_interest();
-
-    let der = match maybe_pem(ee) {
-        Ok(der) => der,
-        Err(_) => {
-            let reason = format!("Failed to parse {ee_name}: the file is not DER, PEM or base64");
-            out.push(err(reason.clone()));
-            return (
-                Some(no_path_reason_report(
-                    ee_name,
-                    None,
-                    TargetStatus::ParseError,
-                    reason,
-                )),
-                out,
-            );
-        }
-    };
-    let target = match parse_cert(&der, ee_name) {
-        Ok(t) => t,
-        Err(e) => {
-            let reason = format!("Failed to parse certificate {ee_name}: {e:?}");
-            out.push(err(reason.clone()));
-            return (
-                Some(no_path_reason_report(
-                    ee_name,
-                    None,
-                    TargetStatus::ParseError,
-                    reason,
-                )),
-                out,
-            );
-        }
-    };
-    let target_summary = CertSummary::from_cert(&target);
-
-    out.push(info(format!(
-        "Building and validating path(s) for {} ({})",
-        ee_name,
-        target.decoded().tbs_certificate().subject()
-    )));
-
-    let path_start = Cell::new(Instant::now());
-    let mut stapler = OcspStapler {
-        ocsp,
-        path_start: &path_start,
-    };
-    let mut reporter = TargetReporter {
-        path_start: &path_start,
-        retain,
-        ee_name,
-        out,
-        path_reports: vec![],
-        valid: 0,
-        invalid: 0,
-        no_paths: None,
-        rejected: None,
-    };
-    let stop = match validate_all {
-        true => StopAt::Exhausted,
-        false => StopAt::FirstValid,
-    };
-    BuildAndValidate::new(cps.clone(), stop).run_local(
-        pe,
-        core::slice::from_ref(&target),
-        &mut stapler,
-        &mut reporter,
-    );
     let TargetReporter {
         mut out,
         path_reports,
@@ -938,6 +982,7 @@ fn validate_target(
         rejected,
         ..
     } = reporter;
+    let target_summary = CertSummary::from_cert(target);
 
     if let Some(reason) = rejected {
         out.push(err(format!(
@@ -957,7 +1002,13 @@ fn validate_target(
         out.push(err(
             no_paths.unwrap_or_else(|| "No certification paths found".to_string())
         ));
-        let report = no_paths_report(pe, &target, toi, ee_name, target_summary);
+        let report = no_paths_report(
+            pe,
+            target,
+            cps.get_time_of_interest(),
+            ee_name,
+            target_summary,
+        );
         out.extend(report.no_paths_hints.iter().map(|h| err(h.clone())));
         return (Some(report), out);
     }
@@ -986,6 +1037,102 @@ fn validate_target(
         }),
         out,
     )
+}
+
+/// Builds and validates certification path(s) for a single target certificate against a fully
+/// prepared [`PkiEnvironment`](certval::PkiEnvironment), returning a structured report for the
+/// target (absent when the certificate could not be parsed) along with displayable notes.
+///
+/// certval's [`BuildAndValidate::run_local`] builds, folds in trust anchor constraints, validates,
+/// checks revocation and decides when the target is settled -- at the first path that validates or
+/// finds the target revoked, or after every path when `validate_all` is set -- by the same rules the
+/// desktop and command line runs follow; this records what it reports.
+///
+/// Revocation status is determined for a path that otherwise validates, when the settings ask for
+/// it, from data the caller has already supplied: revocation data stapled into the path and any
+/// CRL source registered in the environment. Nothing is fetched here. A path whose status cannot be
+/// determined from that data comes back as `RevocationStatusNotDetermined`, which the target rollup
+/// reports as valid-except-revocation-undetermined rather than as an outright failure
+fn validate_target(
+    pe: &PkiEnvironment,
+    cps: &CertificationPathSettings,
+    ee_name: &str,
+    ee: &[u8],
+    validate_all: bool,
+    ocsp: &OcspResponses,
+    retain: Option<&mut Vec<RetainedPath>>,
+) -> (Option<TargetReport>, Vec<ResultLine>) {
+    let target = match parse_target(ee_name, ee) {
+        Ok(target) => target,
+        Err(reason) => return parse_failure(ee_name, reason),
+    };
+
+    let path_start = Cell::new(Instant::now());
+    let mut stapler = OcspStapler {
+        ocsp,
+        path_start: &path_start,
+    };
+    let mut reporter = TargetReporter::new(&path_start, retain, ee_name, &target);
+    BuildAndValidate::new(cps.clone(), stop_at(validate_all)).run_local(
+        pe,
+        core::slice::from_ref(&target),
+        &mut stapler,
+        &mut reporter,
+    );
+    finish_target(pe, cps, ee_name, &target, reporter)
+}
+
+/// As [`validate_target`], with certval's [`BuildAndValidate::run`] fetching through `fetcher`
+/// whatever AIA and SIA URIs the target and the paths found for it name, for as long as the target
+/// is not settled.
+///
+/// What is fetched joins the certificate source registered on `pe` and stays there, with its
+/// partial paths found, so a later run against the same environment builds through it without
+/// fetching it again. Revocation data is still only what the caller supplied: without `std`,
+/// certval checks it with `check_revocation_local` whether or not it fetches certificates.
+#[allow(clippy::too_many_arguments)]
+async fn validate_target_fetching(
+    pe: &mut PkiEnvironment,
+    cps: &CertificationPathSettings,
+    ee_name: &str,
+    ee: &[u8],
+    validate_all: bool,
+    ocsp: &OcspResponses,
+    retain: Option<&mut Vec<RetainedPath>>,
+    fetcher: &mut impl CertificateFetcher,
+) -> (Option<TargetReport>, Vec<ResultLine>) {
+    let target = match parse_target(ee_name, ee) {
+        Ok(target) => target,
+        Err(reason) => return parse_failure(ee_name, reason),
+    };
+
+    let path_start = Cell::new(Instant::now());
+    let mut stapler = OcspStapler {
+        ocsp,
+        path_start: &path_start,
+    };
+    let mut reporter = TargetReporter::new(&path_start, retain, ee_name, &target);
+    let summary = BuildAndValidate::new(cps.clone(), stop_at(validate_all))
+        .run(
+            pe,
+            core::slice::from_ref(&target),
+            &mut stapler,
+            &mut reporter,
+            fetcher,
+        )
+        .await;
+    if summary.certificates_added > 0 {
+        reporter.out.push(info(format!(
+            "Retrieved {} certificate(s) by following AIA and SIA URIs",
+            summary.certificates_added
+        )));
+    }
+    if let DynamicBuildStop::PoolInvalid(e) = &summary.stop {
+        reporter.out.push(err(format!(
+            "The certificate pool could not be used after retrieving certificates: {e:?}"
+        )));
+    }
+    finish_target(pe, cps, ee_name, &target, reporter)
 }
 
 /// Checks whether a certificate is self-signed, i.e., whether its signature verifies using its

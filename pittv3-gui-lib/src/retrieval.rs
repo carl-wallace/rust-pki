@@ -63,7 +63,7 @@ use crate::validate::{candidate_certs_in, maybe_pem, PreparedValidation};
 ///
 /// **An OCSP response is accepted whatever it reports.** `tryLater` and `unauthorized` are answers
 /// a caller needs to see, so this asks only whether the bytes are a response, never whether they
-/// are a useful one -- which is [`cert_ids_from_response`]'s question and belongs to the fold, not here.
+/// are a useful one -- which is `cert_ids_from_response`'s question and belongs to the fold, not here.
 ///
 /// The cost is parsing a body twice, once to decide and once to use. That is the price of the
 /// endpoint not being an open relay, and it is paid on retrieval rather than on validation.
@@ -238,7 +238,7 @@ impl OcspResponses {
     /// Records a retrieved response. Whether it answers *this* path is certval's
     /// `process_ocsp_response` to decide, with the path and the settings in hand, which this has
     /// neither of; whether it carries certificate status at all is
-    /// [`insert_status_response`]'s question, and every retrieving caller goes through that.
+    /// `insert_status_response`'s question, and every retrieving caller goes through that.
     pub fn insert(&self, key: OcspKey, response: Vec<u8>) {
         if let Ok(mut guard) = self.responses.write() {
             guard.insert(key, response);
