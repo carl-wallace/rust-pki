@@ -50,13 +50,13 @@ use pittv3_gui_lib::export::{
 use pittv3_gui_lib::retrieval::{add_uploaded_crl, harvest_revocation_work, staple_uploaded_ocsp};
 
 use crate::relay::{
-    chase_certificates, relay_peek, retrieve_crls, retrieve_ocsp, FetchBudget, RelayFetcher, Tier,
-    MAX_END_ENTITIES,
+    chase_certificates, relay_peek, retrieve_crls, retrieve_ocsp, FetchBudget,
+    RelayCertificateFetcher, RelayFetcher, Tier, MAX_END_ENTITIES,
 };
 use crate::validate::{
     merge_service_stores, prepare_validation, shipped_catalog, validate_hackathon_zip,
-    validate_prepared, validate_prepared_retaining, PreparedValidation, ResultLine, RetainedPath,
-    StoreDescriptor,
+    validate_prepared, validate_prepared_fetching, validate_prepared_retaining, PreparedValidation,
+    ResultLine, RetainedPath, StoreDescriptor,
 };
 
 /// Store selection value indicating no baked-in store, i.e., uploaded trust anchors only
@@ -813,26 +813,25 @@ fn App() -> Element {
         None
     };
 
-    // Certificates found by following AIA and SIA URIs. Held apart from the uploads so that clearing
-    // uploads does not discard them; they feed preparation exactly as an upload does.
-    let mut chased_cas = use_signal(Vec::<(String, Vec<u8>)>::new);
     // Fetched CBOR for the most recently used store, cached as (store id, ta, ca) so repeated
     // validations with the same selection do not re-download it. Keyed by identifier rather than by
     // position, since position is a property of the catalogue rather than of the store.
     let mut loaded_store = use_signal(|| None::<(String, Vec<u8>, Vec<u8>)>);
     // Cached prepared validation environment (parsed stores + discovered partial paths) and its
     // preparation notes. Reused across Validate clicks so re-validating with only the target
-    // certificates changed skips the reparse and, above all, the partial-path discovery.
+    // certificates changed skips the reparse and, above all, the partial-path discovery. What a
+    // chase retrieves is added to its pool and lasts as long as it does: a rebuild starts again
+    // from the inputs on screen, so nothing retrieved stays behind unseen.
     let mut prepared_env = use_signal(|| None::<(PreparedValidation, Vec<ResultLine>)>);
     // Set whenever an input feeding the prepared environment (settings, store selection, uploaded
     // trust anchors or CA certificates) changes, so the next Validate rebuilds it. Starts true
     // because nothing is prepared yet.
     let mut env_dirty = use_signal(|| true);
     // Revocation determinations, kept deliberately outside the prepared environment so they survive
-    // its rebuilds. Uploads and chased certificates make that environment stale, but they change
-    // which paths exist rather than whether a certificate was revoked, so discarding determinations
-    // alongside it would re-fetch revocation data a retrieval had already paid for. Settings changes
-    // are the case that does invalidate them, and the effect that watches settings clears this.
+    // its rebuilds. Uploads make that environment stale, but they change which paths exist rather
+    // than whether a certificate was revoked, so discarding determinations alongside it would
+    // re-fetch revocation data a retrieval had already paid for. Settings changes are the case that
+    // does invalidate them, and the effect that watches settings clears this.
     let rev_cache = use_signal(|| Arc::new(RevocationCache::new()));
     // Confirmation for the Clear button below. Clearing is invisible otherwise -- nothing on screen
     // changes -- so without a word back the only way to tell it happened is to run again and watch
@@ -948,11 +947,11 @@ fn App() -> Element {
         settings();
         env_dirty.set(true);
         // Settings are what genuinely invalidates a cached determination, so this is where the cache
-        // is dropped rather than in the effect watching uploads and chased certificates. A cached
-        // answer expires against the time being asked about, so moving the time of interest backward
-        // can bring an expired one back into range, and an answer vetted under one revocation policy
-        // is not vetted under a stricter one. Cheaper to clear on any settings change than to work
-        // out which fields could matter.
+        // is dropped rather than in the effect watching uploads. A cached answer expires against the
+        // time being asked about, so moving the time of interest backward can bring an expired one
+        // back into range, and an answer vetted under one revocation policy is not vetted under a
+        // stricter one. Cheaper to clear on any settings change than to work out which fields could
+        // matter.
         rev_cache().clear();
     });
 
@@ -982,9 +981,6 @@ fn App() -> Element {
         let _ = mode();
         let _ = uploaded_tas.read();
         let _ = uploaded_cas.read();
-        // Certificates retrieved by chasing feed preparation exactly as an upload does, so the
-        // environment is as stale after a retrieval as after an upload.
-        let _ = chased_cas.read();
         // The tier decides what an unstated revocation preference means, and the settings feed
         // preparation, so changing it makes the prepared environment stale too.
         let _ = tier();
@@ -1594,8 +1590,8 @@ fn App() -> Element {
         }
 
         // What a chase brings back is an input to the store being built and nothing more: it joins
-        // this run's pool rather than `chased_cas`, so generating a store does not quietly change
-        // the environment a validation is holding.
+        // this run's pool rather than the prepared environment, so generating a store does not
+        // quietly change the environment a validation is holding.
         let mut cas = uploaded_cas();
         if gen_chase() && chase_blocked_because().is_none() {
             let mut budget = FetchBudget::new();
@@ -1705,11 +1701,7 @@ fn App() -> Element {
             .as_ref()
             .map(|(ta, ca)| (label.as_str(), ta.as_slice(), ca.as_slice()));
         store_material.set(store_bytes.clone());
-        // Uploaded and retrieved intermediates go into one pool: certval builds paths through
-        // whatever it holds, and where a certificate came from is a matter for the notes rather
-        // than for path building.
-        let mut cas = uploaded_cas();
-        cas.extend(chased_cas());
+        let cas = uploaded_cas();
         let cache = if use_rev_cache() {
             Some(rev_cache())
         } else {
@@ -1836,39 +1828,31 @@ fn App() -> Element {
         // certificates whose revocation status could be asked about, and the CRL distribution
         // points worth retrieving are the ones named on the path that building found.
         if tier().retrieves() {
-            // Chasing is worth doing only when it is asked for and path building came up short.
-            // Determining the second means validating first, and those results are discarded if a
-            // retrieval changes the answer -- which is the same shape the service's own run uses.
-            // With chasing off, the tier retrieves revocation data alone.
-            let built_a_path = !cps.get_retrieve_from_aia_sia_http() || {
-                let guard = prepared_env.read();
-                let Some((prepared, _)) = guard.as_ref() else {
+            // Certificates first, when chasing is asked for. certval builds, and while a target is
+            // unsettled fetches through the relay the AIA and SIA URIs it and its paths name, then
+            // builds again through what came back, which joins the prepared environment's pool and
+            // serves every later click until an input changes. The reports are discarded: the run
+            // validates again once revocation data is in. The environment is taken out of its
+            // signal for the fetch because a guard cannot be held across an await, and nothing
+            // else reads it while a validation runs.
+            if cps.get_retrieve_from_aia_sia_http() {
+                let Some((mut prepared, prep_notes)) = prepared_env.write().take() else {
                     stop_without_environment(notes, validating, view);
                     return;
                 };
-                let (reports, _) = validate_prepared(prepared, &cps, &loaded_ees(), validate_all());
-                reports.iter().any(|r| !r.paths.is_empty())
-            };
-
-            if !built_a_path {
-                let mut seeds = loaded_ees();
-                seeds.extend(uploaded_cas());
-                seeds.extend(chased_cas());
-                let (found, chase_notes) =
-                    chase_certificates(&seeds, &mut budget, Some(cps.get_aia_timeout())).await;
-                notes.write().extend(chase_notes);
-                if !found.is_empty() {
-                    chased_cas.write().extend(found);
-                    if let Err(e) = rebuild_env(cps.clone()).await {
-                        notes.write().push(ResultLine {
-                            class: "err",
-                            text: e,
-                        });
-                        validating.set(false);
-                        view.set(View::Results);
-                        return;
-                    }
-                }
+                let mut fetcher =
+                    RelayCertificateFetcher::new(&mut budget, Some(cps.get_aia_timeout()));
+                validate_prepared_fetching(
+                    &mut prepared,
+                    &cps,
+                    &loaded_ees(),
+                    validate_all(),
+                    false,
+                    &mut fetcher,
+                )
+                .await;
+                notes.write().extend(fetcher.into_notes());
+                prepared_env.set(Some((prepared, prep_notes)));
             }
 
             if cps.get_check_revocation_status() {
@@ -2067,9 +2051,9 @@ fn App() -> Element {
                 .map(|(_, ca)| ca)
                 .or_else(|| pool_includes_ca_store(&uploaded_cas())),
             // What this run made of those inputs, which is a different fact from the store it was
-            // handed and is why the bundle carries both. Present only when an upload or a chased
-            // certificate widened the pool, since that is when preparation discovers paths rather
-            // than reading the ones a fetched store already carries.
+            // handed and is why the bundle carries both. Present only when an upload or a chase
+            // widened the pool, since that is when paths are discovered rather than read from the
+            // ones a fetched store already carries.
             built_graph: prepared.built_graph().map(<[u8]>::to_vec),
             // The anchor half of the same record: the store's anchors plus the uploaded ones.
             built_anchors: prepared.built_anchors().map(<[u8]>::to_vec),

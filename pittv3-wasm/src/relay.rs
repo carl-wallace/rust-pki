@@ -15,6 +15,7 @@
 
 use core::time::Duration;
 
+use certval::{CertFile, CertSource, CertVector, CertificateFetcher, PkiEnvironment};
 use pittv3_gui_lib::retrieval::{
     add_crl, candidate_certificates_in, harvest_chase_uris, insert_status_response,
     MemoryCrlSource, OcspRequestItem, OcspResponses,
@@ -555,6 +556,48 @@ fn redirect_note(requested: &str, response: &Retrieved) -> Option<ResultLine> {
     )))
 }
 
+/// Retrieves one URI expected to serve certificates, charging `budget` and writing what it has to
+/// say to `notes`, and returns the certificates it served.
+///
+/// `None` means the service refused this client for rate limiting: the budget records it and every
+/// later retrieval in the run will stop on it, so the caller stops too. Any other failure is a note
+/// and an empty list, since one broken URI should not end a run other URIs may yet complete.
+async fn retrieve_certificates(
+    uri: &str,
+    budget: &mut FetchBudget,
+    timeout: Option<Duration>,
+    notes: &mut Vec<ResultLine>,
+) -> Option<Vec<Vec<u8>>> {
+    match relay_fetch(uri, timeout).await {
+        Ok(response) => {
+            budget.spend(response.body.len());
+            notes.extend(redirect_note(uri, &response));
+            if response.status != 200 {
+                notes.push(err(format!(
+                    "{uri} answered with status {}",
+                    response.status
+                )));
+                return Some(vec![]);
+            }
+            let certs = candidate_certificates_in(&response.body);
+            if certs.is_empty() {
+                notes.push(err(format!("{uri} served no certificate")));
+            }
+            Some(certs)
+        }
+        Err(RelayError::RateLimited { retry_after, .. }) => {
+            budget.rate_limited(retry_after);
+            notes.push(err(rate_limit_note(retry_after)));
+            None
+        }
+        Err(e) => {
+            budget.spend(0);
+            notes.push(err(format!("Could not retrieve {uri}: {e}")));
+            Some(vec![])
+        }
+    }
+}
+
 /// Chases the authority and subject information access URIs named by `seeds` and whatever they
 /// lead to, returning the certificates retrieved and what the attempt has to say about itself.
 ///
@@ -596,37 +639,13 @@ pub async fn chase_certificates(
             }
             retrieved.push(uri.clone());
 
-            match relay_fetch(&uri, timeout).await {
-                Ok(response) => {
-                    budget.spend(response.body.len());
-                    notes.extend(redirect_note(&uri, &response));
-                    if response.status != 200 {
-                        notes.push(err(format!(
-                            "{uri} answered with status {}",
-                            response.status
-                        )));
-                        continue;
-                    }
-                    let certs = candidate_certificates_in(&response.body);
-                    if certs.is_empty() {
-                        notes.push(err(format!("{uri} served no certificate")));
-                        continue;
-                    }
-                    for (index, der) in certs.into_iter().enumerate() {
-                        let known = seeds.iter().chain(found.iter()).any(|(_, b)| *b == der);
-                        if !known {
-                            found.push((format!("{uri}#{index}"), der));
-                        }
-                    }
-                }
-                Err(RelayError::RateLimited { retry_after, .. }) => {
-                    budget.rate_limited(retry_after);
-                    notes.push(err(rate_limit_note(retry_after)));
-                    return (found, notes);
-                }
-                Err(e) => {
-                    budget.spend(0);
-                    notes.push(err(format!("Could not retrieve {uri}: {e}")));
+            let Some(certs) = retrieve_certificates(&uri, budget, timeout, &mut notes).await else {
+                return (found, notes);
+            };
+            for (index, der) in certs.into_iter().enumerate() {
+                let known = seeds.iter().chain(found.iter()).any(|(_, b)| *b == der);
+                if !known {
+                    found.push((format!("{uri}#{index}"), der));
                 }
             }
         }
@@ -765,6 +784,105 @@ pub async fn retrieve_ocsp(
         notes.push(info(format!("Retrieved {added} OCSP response(s)")));
     }
     (added, notes)
+}
+
+/// certval's [`CertificateFetcher`] over the relay, for a [`BuildAndValidate`] run in the browser.
+///
+/// One per Validate click, spending that click's [`FetchBudget`] -- the same one the revocation
+/// retrieval that follows spends, so a run that chased its budget away does not find out again
+/// there. Remembers every URI it has fetched, because certval forgets them between runs and a
+/// click is a run per target. Once the budget is spent or the service refuses this client, it says
+/// so once and adds nothing more, which ends the run: certval stops when a fetch adds nothing.
+///
+/// A certificate the pool already holds is not added again, so an AIA URI that serves an
+/// intermediate the store already carries costs a fetch and grows nothing.
+///
+/// [`BuildAndValidate`]: certval::BuildAndValidate
+pub struct RelayCertificateFetcher<'a> {
+    budget: &'a mut FetchBudget,
+    timeout: Option<Duration>,
+    fetched: Vec<String>,
+    stopped: bool,
+    added: usize,
+    notes: Vec<ResultLine>,
+}
+
+impl<'a> RelayCertificateFetcher<'a> {
+    /// A fetcher spending `budget`, with each retrieval allowed `timeout` when one is stated.
+    pub fn new(budget: &'a mut FetchBudget, timeout: Option<Duration>) -> Self {
+        RelayCertificateFetcher {
+            budget,
+            timeout,
+            fetched: vec![],
+            stopped: false,
+            added: 0,
+            notes: vec![],
+        }
+    }
+
+    /// What the fetching had to say, ending with how many certificates it added, for the run's
+    /// notes.
+    pub fn into_notes(mut self) -> Vec<ResultLine> {
+        if self.added > 0 {
+            self.notes.push(info(format!(
+                "Retrieved {} certificate(s) by following AIA and SIA URIs",
+                self.added
+            )));
+        }
+        self.notes
+    }
+}
+
+impl CertificateFetcher for RelayCertificateFetcher<'_> {
+    async fn fetch(
+        &mut self,
+        _pe: &PkiEnvironment,
+        uris: &[String],
+        cert_source: &mut CertSource,
+    ) -> certval::Result<()> {
+        let mut added: Vec<Vec<u8>> = vec![];
+        for uri in uris {
+            if self.stopped {
+                break;
+            }
+            if self.fetched.contains(uri) {
+                continue;
+            }
+            if !self.budget.available() {
+                self.notes.push(err(format!(
+                    "Stopped retrieving certificates: {}",
+                    self.budget.stop_reason()
+                )));
+                self.stopped = true;
+                break;
+            }
+            self.fetched.push(uri.clone());
+
+            let Some(certs) =
+                retrieve_certificates(uri, self.budget, self.timeout, &mut self.notes).await
+            else {
+                self.stopped = true;
+                break;
+            };
+            for (index, der) in certs.into_iter().enumerate() {
+                let held = added.contains(&der)
+                    || cert_source
+                        .certs()
+                        .iter()
+                        .flatten()
+                        .any(|c| c.as_bytes() == der.as_slice());
+                if !held {
+                    self.added += 1;
+                    added.push(der.clone());
+                    cert_source.push(CertFile {
+                        filename: format!("{uri}#{index}"),
+                        bytes: der,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The [`UriFetcher`] the browser uses: every retrieval goes through the relay.

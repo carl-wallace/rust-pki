@@ -748,6 +748,26 @@ mod fetching {
         );
     }
 
+    /// The graph an export carries is the pool as the fetch left it, so a replay builds the same
+    /// path without fetching.
+    #[tokio::test]
+    async fn the_built_graph_carries_what_was_fetched() {
+        let cps = settings();
+        let (mut prepared, _) = prepare(&anchor(), &[], &cps).expect("the anchor is usable");
+        let holds_the_intermediate = |graph: Option<&[u8]>| {
+            graph
+                .and_then(|bytes| CertSource::new_from_cbor(bytes).ok())
+                .is_some_and(|source| source.get_buffers().iter().any(|cf| cf.bytes == CA))
+        };
+        assert!(!holds_the_intermediate(prepared.built_graph()));
+
+        let mut fetcher = serving_the_intermediate();
+        validate_prepared_fetching(&mut prepared, &cps, &target(), false, false, &mut fetcher)
+            .await;
+
+        assert!(holds_the_intermediate(prepared.built_graph()));
+    }
+
     /// What a fetch added stays in the preparation's pool, so the next run builds through it with
     /// nothing fetched -- including a run that does not fetch at all.
     #[tokio::test]

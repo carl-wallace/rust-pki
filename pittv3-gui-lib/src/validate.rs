@@ -654,6 +654,10 @@ pub fn validate_prepared_retaining(
 /// found, so it serves every later target and every later run against this preparation. Each target
 /// is a run of its own, and certval does not fetch a URI twice within a run but does across runs;
 /// a fetcher that should not is one that remembers what it fetched.
+///
+/// When anything was added, [`PreparedValidation::built_graph`] is serialized again from the source
+/// as it now stands, whether or not preparation built one: the pool is no longer the store it was
+/// prepared from, and an export has to carry what was fetched for a replay to build the same paths.
 pub async fn validate_prepared_fetching(
     prepared: &mut PreparedValidation,
     cps: &CertificationPathSettings,
@@ -662,6 +666,8 @@ pub async fn validate_prepared_fetching(
     retain: bool,
     fetcher: &mut impl CertificateFetcher,
 ) -> (Vec<TargetReport>, Vec<ResultLine>, Vec<RetainedPath>) {
+    let pool_size = |pe: &PkiEnvironment| pe.certificate_source().map_or(0, CertSource::len);
+    let pool_before = pool_size(&prepared.pe);
     let mut out = vec![];
     let mut reports = vec![];
     let mut retained = vec![];
@@ -681,6 +687,11 @@ pub async fn validate_prepared_fetching(
         out.extend(lines);
         if let Some(r) = report {
             reports.push(r);
+        }
+    }
+    if pool_size(&prepared.pe) > pool_before {
+        if let Some(source) = prepared.pe.certificate_source() {
+            prepared.built_graph = source.serialize(CertificationPathBuilderFormats::Cbor).ok();
         }
     }
     (reports, out, retained)
