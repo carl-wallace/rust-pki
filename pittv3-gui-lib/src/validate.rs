@@ -6,6 +6,7 @@
 //! obtained — fetched in the browser, read from disk on the desktop, or handed over by a server —
 //! so the same validation path serves every frontend and no frontend forks it.
 
+use std::cell::Cell;
 use std::io::{Cursor, Read};
 #[cfg(feature = "revocation")]
 use std::sync::Arc;
@@ -735,9 +736,115 @@ fn staple_ocsp(path: &mut CertificationPath, ocsp: &OcspResponses) {
     }
 }
 
+/// Staples the run's OCSP responses into each path just before certval validates it, and notes the
+/// moment it did.
+///
+/// [`BuildAndValidate::run_local`] calls the stapler immediately before validating a path and the
+/// observer immediately after, and times nothing itself (it builds without `std`, so without a
+/// clock). The time between the two is the time spent stapling, validating and checking
+/// revocation, which is what a path's duration has always reported here.
+struct OcspStapler<'a> {
+    ocsp: &'a OcspResponses,
+    path_start: &'a Cell<Instant>,
+}
+
+impl Stapler for OcspStapler<'_> {
+    fn staple(&mut self, path: &mut CertificationPath) {
+        self.path_start.set(Instant::now());
+        if !self.ocsp.is_empty() {
+            staple_ocsp(path, self.ocsp);
+        }
+    }
+}
+
+/// What [`validate_target`] records of a run: a line and a [`PathReport`] for each path validated,
+/// the path itself when retaining, and why the target ended up with no path, if it did.
+struct TargetReporter<'a> {
+    path_start: &'a Cell<Instant>,
+    retain: Option<&'a mut Vec<RetainedPath>>,
+    ee_name: &'a str,
+    out: Vec<ResultLine>,
+    path_reports: Vec<PathReport>,
+    valid: usize,
+    invalid: usize,
+    no_paths: Option<String>,
+    rejected: Option<String>,
+}
+
+impl LocalBuildObserver for TargetReporter<'_> {
+    fn path(&mut self, _pe: &PkiEnvironment, record: &PathRecord<'_>) {
+        let duration_ms = record
+            .duration
+            .unwrap_or_else(|| self.path_start.get().elapsed())
+            .as_millis() as u64;
+        self.path_reports.push(PathReport::from_path_results(
+            record.path,
+            record.results,
+            record.outcome.as_ref().err(),
+            duration_ms,
+        ));
+        // Kept for a later export, with the settings this path was actually judged under rather than
+        // the run's -- `record.cps` carries the RFC 5937 trust anchor constraints folded in, and a
+        // manifest reporting the run's settings would name inputs the path was not validated
+        // against. Paths that failed are kept too: a failure is the case someone most wants the
+        // material for.
+        if let Some(retained) = self.retain.as_deref_mut() {
+            retained.push(RetainedPath {
+                target_name: self.ee_name.to_string(),
+                path: record.path.clone(),
+                cps: record.cps.clone(),
+                cpr: record.results.clone(),
+                duration_ms,
+            });
+        }
+        let cert_count = record.path.intermediates.len() + 2;
+        match record.outcome {
+            Ok(_) => {
+                self.valid += 1;
+                self.out.push(ok(format!(
+                    "Path {} ({} certificates): VALID",
+                    record.index + 1,
+                    cert_count
+                )));
+            }
+            Err(e) => {
+                self.invalid += 1;
+                self.out.push(err(format!(
+                    "Path {} ({} certificates): INVALID with {e:?}",
+                    record.index + 1,
+                    cert_count
+                )));
+            }
+        }
+    }
+
+    fn no_paths(&mut self, _pe: &PkiEnvironment, _target: usize, error: Option<&Error>) {
+        self.no_paths = Some(match error {
+            Some(e) => format!("Failed to find certification paths: {e:?}"),
+            None => "No certification paths found".to_string(),
+        });
+    }
+
+    // A check failed while building the path (e.g. the target is not valid at the time of interest)
+    // -- a rejection of the certificate, not an absence of candidate issuers -- so it is reported as
+    // an invalid target carrying the reason rather than as the neutral "no paths found", which reads
+    // like a store or configuration problem.
+    fn rejected(&mut self, _target: usize, error: &Error) {
+        self.rejected = Some(match error {
+            Error::PathValidation(pvs) => format!("{pvs:?}"),
+            other => format!("{other:?}"),
+        });
+    }
+}
+
 /// Builds and validates certification path(s) for a single target certificate against a fully
 /// prepared [`PkiEnvironment`](certval::PkiEnvironment), returning a structured report for the
 /// target (absent when the certificate could not be parsed) along with displayable notes.
+///
+/// certval's [`BuildAndValidate::run_local`] builds, folds in trust anchor constraints, validates,
+/// checks revocation and decides when the target is settled -- at the first path that validates or
+/// finds the target revoked, or after every path when `validate_all` is set -- by the same rules the
+/// desktop and command line runs follow; this records what it reports.
 ///
 /// Revocation status is determined for a path that otherwise validates, when the settings ask for
 /// it, from data the caller has already supplied: revocation data stapled into the path and any
@@ -751,7 +858,7 @@ fn validate_target(
     ee: &[u8],
     validate_all: bool,
     ocsp: &OcspResponses,
-    mut retain: Option<&mut Vec<RetainedPath>>,
+    retain: Option<&mut Vec<RetainedPath>>,
 ) -> (Option<TargetReport>, Vec<ResultLine>) {
     let mut out = vec![];
     let toi = cps.get_time_of_interest();
@@ -796,139 +903,63 @@ fn validate_target(
         target.decoded().tbs_certificate().subject()
     )));
 
-    let mut paths: Vec<CertificationPath> = vec![];
-    if let Err(e) = pe.get_paths_for_target(&target, &mut paths, 0, toi) {
-        // A PathValidation error means a check failed while building the path (e.g. the target is
-        // not valid at the time of interest) — a rejection of the certificate, not an absence of
-        // candidate issuers. Report it as an invalid target carrying the reason rather than the
-        // neutral "no paths found", which reads like a store/configuration problem. Other errors
-        // (no candidate path exists) keep the no-paths-found outcome.
-        if let Error::PathValidation(pvs) = &e {
-            let reason = format!("{pvs:?}");
-            out.push(err(format!(
-                "{ee_name}: certificate rejected during path building — {reason}"
-            )));
-            return (
-                Some(no_path_reason_report(
-                    ee_name,
-                    Some(target_summary),
-                    TargetStatus::Invalid,
-                    reason,
-                )),
-                out,
-            );
-        }
-        out.push(err(format!("Failed to find certification paths: {e:?}")));
-        let report = no_paths_report(pe, &target, toi, ee_name, target_summary);
-        out.extend(report.no_paths_hints.iter().map(|h| err(h.clone())));
-        return (Some(report), out);
+    let path_start = Cell::new(Instant::now());
+    let mut stapler = OcspStapler {
+        ocsp,
+        path_start: &path_start,
+    };
+    let mut reporter = TargetReporter {
+        path_start: &path_start,
+        retain,
+        ee_name,
+        out,
+        path_reports: vec![],
+        valid: 0,
+        invalid: 0,
+        no_paths: None,
+        rejected: None,
+    };
+    let stop = match validate_all {
+        true => StopAt::Exhausted,
+        false => StopAt::FirstValid,
+    };
+    BuildAndValidate::new(cps.clone(), stop).run_local(
+        pe,
+        core::slice::from_ref(&target),
+        &mut stapler,
+        &mut reporter,
+    );
+    let TargetReporter {
+        mut out,
+        path_reports,
+        valid,
+        invalid,
+        no_paths,
+        rejected,
+        ..
+    } = reporter;
+
+    if let Some(reason) = rejected {
+        out.push(err(format!(
+            "{ee_name}: certificate rejected during path building — {reason}"
+        )));
+        return (
+            Some(no_path_reason_report(
+                ee_name,
+                Some(target_summary),
+                TargetStatus::Invalid,
+                reason,
+            )),
+            out,
+        );
     }
-    if paths.is_empty() {
-        out.push(err("No certification paths found".to_string()));
-        let report = no_paths_report(pe, &target, toi, ee_name, target_summary);
-        out.extend(report.no_paths_hints.iter().map(|h| err(h.clone())));
-        return (Some(report), out);
-    }
-
-    let mut valid = 0;
-    let mut invalid = 0;
-    let mut path_reports = vec![];
-    for (i, path) in paths.iter_mut().enumerate() {
-        let path_start = Instant::now();
-        let mut cpr = CertificationPathResults::new();
-        // Put any retrieved OCSP response where the checker looks for it. Its slots are indexed by
-        // position in this path, while the responses are held by what they are about, so the two
-        // are matched up here -- freshly, against whatever path building has just produced.
-        if !ocsp.is_empty() {
-            staple_ocsp(path, ocsp);
-        }
-        // fold RFC 5914 trust anchor constraints into the settings per RFC 5937; this is a no-op
-        // clone when enforcement is disabled, and validate_path does not perform it itself
-        let path_cps = match enforce_trust_anchor_constraints(cps, &path.trust_anchor) {
-            Ok(c) => c,
-            Err(e) => {
-                invalid += 1;
-                out.push(err(format!(
-                    "Path {}: failed to apply trust anchor constraints: {e:?}",
-                    i + 1
-                )));
-                path_reports.push(PathReport::from_path_results(
-                    path,
-                    &CertificationPathResults::new(),
-                    Some(&e),
-                    path_start.elapsed().as_millis() as u64,
-                ));
-                continue;
-            }
-        };
-        #[cfg(not(feature = "revocation"))]
-        let r = pe.validate_path(pe, &path_cps, path, &mut cpr);
-        #[cfg(feature = "revocation")]
-        let mut r = pe.validate_path(pe, &path_cps, path, &mut cpr);
-
-        // Revocation is checked only after the path itself validates, so a path that failed for
-        // another reason reports that reason rather than a revocation status nothing was going to
-        // determine. The data consulted is whatever the caller has already put in the path's
-        // stapled slots plus any registered CRL source; this call fetches nothing, which is why it
-        // belongs in a path that a browser can run.
-        #[cfg(feature = "revocation")]
-        if r.is_ok() && path_cps.get_check_revocation_status() {
-            r = check_revocation_local(pe, &path_cps, path, &mut cpr);
-        }
-
-        let duration_ms = path_start.elapsed().as_millis() as u64;
-        path_reports.push(PathReport::from_path_results(
-            path,
-            &cpr,
-            r.as_ref().err(),
-            duration_ms,
+    if path_reports.is_empty() {
+        out.push(err(
+            no_paths.unwrap_or_else(|| "No certification paths found".to_string())
         ));
-        // Kept for a later export, with the settings this path was actually judged under rather than
-        // the run's -- `path_cps` carries the RFC 5937 trust anchor constraints folded in above, and
-        // a manifest reporting the run's settings would name inputs the path was not validated
-        // against. Paths that failed are kept too: a failure is the case someone most wants the
-        // material for.
-        if let Some(retained) = retain.as_deref_mut() {
-            retained.push(RetainedPath {
-                target_name: ee_name.to_string(),
-                path: path.clone(),
-                cps: path_cps.clone(),
-                cpr: cpr.clone(),
-                duration_ms,
-            });
-        }
-        let cert_count = path.intermediates.len() + 2;
-        match r {
-            Ok(_) => {
-                valid += 1;
-                out.push(ok(format!(
-                    "Path {} ({} certificates): VALID",
-                    i + 1,
-                    cert_count
-                )));
-                if !validate_all {
-                    break;
-                }
-            }
-            Err(e) => {
-                invalid += 1;
-                out.push(err(format!(
-                    "Path {} ({} certificates): INVALID with {e:?}",
-                    i + 1,
-                    cert_count
-                )));
-                // A revoked end entity is the same certificate on every candidate path, so the
-                // first path to report it has settled the target and the rest cost a signature
-                // check and a revocation lookup to reach the same answer. Stop for the same reason
-                // and under the same condition as a successful path does above: the run has what it
-                // came for, unless validate_all asked to see every path regardless.
-                let revoked =
-                    e == Error::PathValidation(PathValidationStatus::CertificateRevokedEndEntity);
-                if revoked && !validate_all {
-                    break;
-                }
-            }
-        }
+        let report = no_paths_report(pe, &target, toi, ee_name, target_summary);
+        out.extend(report.no_paths_hints.iter().map(|h| err(h.clone())));
+        return (Some(report), out);
     }
 
     let summary = format!(
