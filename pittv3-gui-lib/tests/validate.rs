@@ -1,5 +1,5 @@
-//! Integration tests for the browser validation path: `prepare_validation`, `validate_prepared`
-//! and `validate_prepared_retaining`.
+//! Integration tests for the browser validation path: `prepare_validation`, `validate_prepared`,
+//! `validate_prepared_retaining` and `validate_prepared_fetching`.
 //!
 //! These are what the two GUI frontends run a validation through. `pittv3-lib`'s suite exercises
 //! `std_utils::validate_targets`, a different function reached by a different caller, so the two
@@ -649,5 +649,123 @@ fn a_damaged_cbor_store_upload_is_reported_as_a_store_that_failed_to_decode() {
                 .any(|l| l.text.contains(name) && l.text.contains("PEM/DER")),
             "{name} is not tried as certificate material: {lines:#?}"
         );
+    }
+}
+
+/// `validate_prepared_fetching`, driven by a fetcher that serves a fixture instead of the network.
+///
+/// The amazon.com chain from certval's own dynamic build test: the end entity's AIA names its
+/// intermediate at a caIssuers URI, so starting from the anchor alone a path exists only once that
+/// URI has been fetched. Gated on `rsa` because the chain is RSA throughout.
+#[cfg(feature = "rsa")]
+mod fetching {
+    use std::collections::BTreeMap;
+
+    use certval::*;
+    use pittv3_gui_lib::validate::{validate_prepared, validate_prepared_fetching};
+    use pittv3_lib::report::TargetStatus;
+
+    use super::{prepare, Pool};
+
+    const CA_ISSUERS_URI: &str = "http://cacerts.digicert.com/DigiCertGlobalCAG2.crt";
+    const TA: &[u8] = include_bytes!("../../certval/tests/examples/amazon.com/0-ta.der");
+    const CA: &[u8] = include_bytes!("../../certval/tests/examples/amazon.com/1.der");
+    const EE: &[u8] = include_bytes!("../../certval/tests/examples/amazon.com/2-target.der");
+
+    /// Serves what `responses` maps each URI to and records every URI it is asked for.
+    #[derive(Default)]
+    struct StubFetcher {
+        responses: BTreeMap<String, Vec<u8>>,
+        requested: Vec<String>,
+    }
+
+    impl CertificateFetcher for StubFetcher {
+        async fn fetch(
+            &mut self,
+            _pe: &PkiEnvironment,
+            uris: &[String],
+            cert_source: &mut CertSource,
+        ) -> Result<()> {
+            self.requested.extend(uris.iter().cloned());
+            for uri in uris {
+                if let Some(bytes) = self.responses.get(uri) {
+                    cert_source.push(CertFile {
+                        filename: uri.clone(),
+                        bytes: bytes.clone(),
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn serving_the_intermediate() -> StubFetcher {
+        StubFetcher {
+            responses: BTreeMap::from([(CA_ISSUERS_URI.to_string(), CA.to_vec())]),
+            ..Default::default()
+        }
+    }
+
+    /// The instant certval's dynamic build test uses, inside the end entity's validity, with
+    /// revocation off so nothing depends on data this fixture has no source for.
+    fn settings() -> CertificationPathSettings {
+        let mut cps = CertificationPathSettings::new();
+        cps.set_time_of_interest(TimeOfInterest::from_unix_secs(1_646_567_209).unwrap());
+        cps.set_check_revocation_status(false);
+        cps
+    }
+
+    fn anchor() -> Pool {
+        vec![("0-ta.der".to_string(), TA.to_vec())]
+    }
+
+    fn target() -> Pool {
+        vec![("2-target.der".to_string(), EE.to_vec())]
+    }
+
+    #[tokio::test]
+    async fn fetches_the_missing_intermediate_and_validates() {
+        let cps = settings();
+        let (mut prepared, _) = prepare(&anchor(), &[], &cps).expect("the anchor is usable");
+
+        // Without fetching there is no path: the intermediate is only at the AIA URI.
+        let (unfetched, _) = validate_prepared(&prepared, &cps, &target(), false);
+        assert_eq!(unfetched[0].status, TargetStatus::NoPathsFound);
+
+        let mut fetcher = serving_the_intermediate();
+        let (reports, lines, _) =
+            validate_prepared_fetching(&mut prepared, &cps, &target(), false, false, &mut fetcher)
+                .await;
+
+        assert_eq!(fetcher.requested, vec![CA_ISSUERS_URI.to_string()]);
+        assert_eq!(reports[0].status, TargetStatus::Valid, "{:#?}", reports[0]);
+        assert_eq!(reports[0].paths.len(), 1, "{:#?}", reports[0]);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.text.contains("Retrieved 1 certificate(s)")),
+            "{lines:#?}"
+        );
+    }
+
+    /// What a fetch added stays in the preparation's pool, so the next run builds through it with
+    /// nothing fetched -- including a run that does not fetch at all.
+    #[tokio::test]
+    async fn what_was_fetched_serves_later_runs() {
+        let cps = settings();
+        let (mut prepared, _) = prepare(&anchor(), &[], &cps).expect("the anchor is usable");
+        let mut fetcher = serving_the_intermediate();
+        validate_prepared_fetching(&mut prepared, &cps, &target(), false, false, &mut fetcher)
+            .await;
+
+        let (reports, _) = validate_prepared(&prepared, &cps, &target(), false);
+        assert_eq!(reports[0].status, TargetStatus::Valid, "{:#?}", reports[0]);
+
+        let mut idle = StubFetcher::default();
+        let (reports, _, _) =
+            validate_prepared_fetching(&mut prepared, &cps, &target(), false, false, &mut idle)
+                .await;
+        assert_eq!(reports[0].status, TargetStatus::Valid, "{:#?}", reports[0]);
+        assert!(idle.requested.is_empty(), "{:?}", idle.requested);
     }
 }

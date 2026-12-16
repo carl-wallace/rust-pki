@@ -813,11 +813,8 @@ fn App() -> Element {
         None
     };
 
-    // Certificates this session retrieved rather than was given: those found by following AIA and
-    // SIA URIs, and the intermediates a host sent alongside its own certificate during a handshake.
-    // Held apart from the uploads so that clearing uploads does not discard them and so the notes
-    // can say where a certificate in the path came from; they feed preparation exactly as an upload
-    // does.
+    // Certificates found by following AIA and SIA URIs. Held apart from the uploads so that clearing
+    // uploads does not discard them; they feed preparation exactly as an upload does.
     let mut chased_cas = use_signal(Vec::<(String, Vec<u8>)>::new);
     // Fetched CBOR for the most recently used store, cached as (store id, ta, ca) so repeated
     // validations with the same selection do not re-download it. Keyed by identifier rather than by
@@ -1429,7 +1426,9 @@ fn App() -> Element {
                     .map(|(i, der)| (format!("{source} sent #{}", i + 2), der))
                     .collect::<Vec<(String, Vec<u8>)>>();
                 let intermediates = chain.len();
-                extend_unique(chased_cas, chain);
+                // Joined to the uploads rather than held apart: no URI leads back to them, so they
+                // must outlive a rebuild of the environment, and the label says where they came from.
+                extend_unique(uploaded_cas, chain);
 
                 let stapled = presented.stapled_ocsp.is_some();
                 if let Some(response) = presented.stapled_ocsp {

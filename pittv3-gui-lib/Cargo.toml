@@ -79,6 +79,7 @@ base64ct = { version = "1.8.3", default-features = false, features = ["alloc"] }
 # parser. Dev-dependencies, so neither joins the library graph the frontends are built from.
 clap = { version = "4.6.2", features = ["std", "derive"] }
 pittv3-lib = { path = "../pittv3-lib", features = ["clap", "std"] }
+tokio = { version = "1.52.3", features = ["macros", "rt"] }
 
 [package.metadata.docs.rs]
 all-features = true
