@@ -81,7 +81,7 @@ certval_stores_mozilla = { git = "https://github.com/carl-wallace/certval-stores
 # trust anchor in it. Both are already in this crate's build graph through
 # certval_stores_core, so neither adds a crate to compile.
 sha2 = { version = "0.11.0", default-features = false }
-x509-cert = { version = "0.3.0", default-features = false }
+x509-cert = { version = "0.3.2", default-features = false }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
