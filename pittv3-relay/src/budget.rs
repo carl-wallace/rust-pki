@@ -69,14 +69,19 @@ impl Default for ChaseBudgetLimits {
     fn default() -> Self {
         ChaseBudgetLimits {
             max_total_bytes: 64 * 1024 * 1024,
-            max_fetches: 64,
+            // Measured 2026-12-21: validating every path for one ECA end entity with ECA Root CA 5
+            // as the only anchor crawls the meshes it links to and ends by itself at 78 fetches
+            // (176 certificates, 6.4 seconds). The previous 64 cut that search short. 256 leaves
+            // room for a run that trusts more anchors, and so reaches further, while the time
+            // and byte caps still bound a crawl that goes nowhere.
+            max_fetches: 256,
             // Measured 2026-09-24: a full 32-target request of unexpired certificates, revocation
             // retrieval and no chasing, took 93 seconds -- roughly 3 seconds for each certificate
             // that found a path, almost all of it network. Sixty seconds would have truncated it
             // and reported undetermined status for the remainder. Two minutes covers that case and
             // still ends a chase that is going nowhere; a request that needs longer is one a
-            // deployment should want cut short. The byte and fetch caps were comfortable in the
-            // same run and are unchanged.
+            // deployment should want cut short. The byte cap was comfortable in the same run and
+            // is unchanged.
             max_duration: Duration::from_secs(120),
         }
     }
