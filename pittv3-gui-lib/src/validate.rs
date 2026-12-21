@@ -660,6 +660,14 @@ pub fn validate_prepared_retaining(
 /// When anything was added, [`PreparedValidation::built_graph`] is serialized again from the source
 /// as it now stands, whether or not preparation built one: the pool is no longer the store it was
 /// prepared from, and an export has to carry what was fetched for a replay to build the same paths.
+///
+/// **Revocation is not checked here, whatever `cps` says.** This is the pass that finds paths, and
+/// both tiers retrieve revocation data only after it, for the paths it found, then validate again
+/// under the caller's settings. Checked here, every path would end "revocation status not
+/// determined", which certval does not count as settled, so a run that needed one fetch kept
+/// fetching until its budget ran out (64 fetches and 167 certificates for one ECA target on
+/// 2026-12-21, against 1 fetch with revocation off). The reports this returns therefore say
+/// nothing about revocation.
 pub async fn validate_prepared_fetching(
     prepared: &mut PreparedValidation,
     cps: &CertificationPathSettings,
@@ -668,6 +676,9 @@ pub async fn validate_prepared_fetching(
     retain: bool,
     fetcher: &mut impl CertificateFetcher,
 ) -> (Vec<TargetReport>, Vec<ResultLine>, Vec<RetainedPath>) {
+    let mut cps = cps.clone();
+    cps.set_check_revocation_status(false);
+    let cps = &cps;
     let pool_size = |pe: &PkiEnvironment| pe.certificate_source().map_or(0, CertSource::len);
     let pool_before = pool_size(&prepared.pe);
     let mut out = vec![];

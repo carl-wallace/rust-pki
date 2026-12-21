@@ -768,6 +768,27 @@ mod fetching {
         assert!(holds_the_intermediate(prepared.built_graph()));
     }
 
+    /// With revocation checking on and no revocation data at hand, as in both tiers' search pass,
+    /// the path still comes back `Valid` rather than `ValidExceptRevocationUndetermined`. Only a
+    /// path that validates settles a target in certval, and an unsettled target keeps fetching: on
+    /// 2026-12-21 one ECA target took 64 fetches where it needed 1. This fixture's chain has no
+    /// further URIs to follow, so the fetch count cannot show the crawl; the status is what decides
+    /// it.
+    #[tokio::test]
+    async fn revocation_checking_does_not_prolong_the_search() {
+        let mut cps = settings();
+        cps.set_check_revocation_status(true);
+        let (mut prepared, _) = prepare(&anchor(), &[], &cps).expect("the anchor is usable");
+
+        let mut fetcher = serving_the_intermediate();
+        let (reports, _, _) =
+            validate_prepared_fetching(&mut prepared, &cps, &target(), false, false, &mut fetcher)
+                .await;
+
+        assert_eq!(fetcher.requested, vec![CA_ISSUERS_URI.to_string()]);
+        assert_eq!(reports[0].status, TargetStatus::Valid, "{:#?}", reports[0]);
+    }
+
     /// What a fetch added stays in the preparation's pool, so the next run builds through it with
     /// nothing fetched -- including a run that does not fetch at all.
     #[tokio::test]
