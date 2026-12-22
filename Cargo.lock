@@ -5196,7 +5196,6 @@ name = "pittv3-lib"
 version = "0.2.0-rc.3"
 dependencies = [
  "base64ct",
- "bytes",
  "certval",
  "certval-awslc",
  "certval-cng",

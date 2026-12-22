@@ -2157,22 +2157,30 @@ pub(crate) fn App() -> Element {
                 }
             };
 
+            // The Inspect view's target rides along in `args` so it is saved with the rest of the
+            // form, but it is not part of this run: `options_std` treats any listing argument as a
+            // request for that listing in place of validation, so a value left on the Inspect form
+            // turned every run into a partial-path listing, or into a failure when the file it
+            // named had since moved. `save_args` below still gets `args`, so the form keeps it.
+            let mut run_args = args.clone();
+            run_args.list_partial_paths_for_target = None;
+
             // A trust store is a pair, and the two parts are two generation runs: `--generate`
             // writes one store to `--cbor`, and `--cbor-ta-store` says which kind. Naming both
             // output rows therefore means two passes rather than an ambiguity to resolve. Every
             // other view runs exactly once, with the args as built.
-            let passes: Vec<Pittv3Args> = match args.generate {
-                false => vec![args.clone()],
+            let passes: Vec<Pittv3Args> = match run_args.generate {
+                false => vec![run_args.clone()],
                 true => {
                     let mut passes = vec![];
                     if let Some(ca) = path_or_none(s_cbor) {
-                        let mut p = args.clone();
+                        let mut p = run_args.clone();
                         p.cbor = Some(ca);
                         p.cbor_ta_store = false;
                         passes.push(p);
                     }
                     if let Some(ta) = path_or_none(s_ta_cbor) {
-                        let mut p = args.clone();
+                        let mut p = run_args.clone();
                         p.cbor = Some(ta);
                         p.cbor_ta_store = true;
                         passes.push(p);
@@ -2203,7 +2211,7 @@ pub(crate) fn App() -> Element {
             }
             s_can_export.set(false);
             s_run_stamp.set(Some(now_as_unix_epoch()));
-            s_run_inputs.set(Some((args.clone(), stores::env_for(s_store()))));
+            s_run_inputs.set(Some((run_args.clone(), stores::env_for(s_store()))));
             let run_cache = rev_cache.clone();
             let run_prepared = prepared_graph.clone();
             let run_retained = retained.clone();
