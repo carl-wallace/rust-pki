@@ -4,7 +4,7 @@
 
 use alloc::{vec, vec::Vec};
 
-use log::error;
+use log::{debug, error};
 
 use der::asn1::BitString;
 use ml_dsa::{MlDsa44, MlDsa65, MlDsa87};
@@ -38,7 +38,7 @@ macro_rules! pqverify_mldsa {
                     match vk.verify_with_context($message_to_verify, ctx, &sig) {
                         true => return Ok(()),
                         false => {
-                            error!("Failed to verify ML DSA signature with context");
+                            debug!("Failed to verify ML DSA signature with context");
                             return Err(Error::PathValidation(
                                 PathValidationStatus::SignatureVerificationFailure,
                             ));
@@ -48,7 +48,7 @@ macro_rules! pqverify_mldsa {
                     match vk.verify($message_to_verify, &sig) {
                         Ok(_) => return Ok(()),
                         Err(e) => {
-                            error!("Failed to verify ML DSA signature: {}", e);
+                            debug!("Failed to verify ML DSA signature: {}", e);
                             return Err(Error::PathValidation(
                                 PathValidationStatus::SignatureVerificationFailure,
                             ));
@@ -92,7 +92,7 @@ macro_rules! pqverify_ph_mldsa {
                 match vk.verify_internal(&message_rep, &sig) {
                     true => return Ok(()),
                     false => {
-                        error!("Failed to verify Hash ML DSA signature");
+                        debug!("Failed to verify Hash ML DSA signature");
                         return Err(Error::PathValidation(
                             PathValidationStatus::SignatureVerificationFailure,
                         ));
@@ -127,7 +127,7 @@ macro_rules! pqverify_slhdsa {
             match vk.verify(message_to_verify, &sig) {
                 Ok(_) => Ok(()),
                 Err(e) => {
-                    error!("Failed to verify SLH DSA signature: {}", e);
+                    debug!("Failed to verify SLH DSA signature: {}", e);
                     Err(Error::PathValidation(
                         PathValidationStatus::SignatureVerificationFailure,
                     ))
@@ -167,7 +167,7 @@ macro_rules! pqverify_ph_slhdsa {
             match vk.slh_verify_internal(&[&message_rep], &sig) {
                 Ok(_) => Ok(()),
                 Err(e) => {
-                    error!("Failed to verify SLH DSA signature: {}", e);
+                    debug!("Failed to verify SLH DSA signature: {}", e);
                     Err(Error::PathValidation(
                         PathValidationStatus::SignatureVerificationFailure,
                     ))
@@ -211,7 +211,7 @@ macro_rules! pqverify_ph_slhdsa_shake {
             match vk.slh_verify_internal(&[&message_rep], &sig) {
                 Ok(_) => Ok(()),
                 Err(e) => {
-                    error!("Failed to verify SLH DSA signature: {}", e);
+                    debug!("Failed to verify SLH DSA signature: {}", e);
                     Err(Error::PathValidation(
                         PathValidationStatus::SignatureVerificationFailure,
                     ))
