@@ -16,6 +16,7 @@ use std::io::{Cursor, Write};
 use certval::{
     CertificationPath, CertificationPathResults, CertificationPathSettings, PkiEnvironment,
 };
+use pittv3_lib::der_or_pem::looks_like_cbor_store;
 use pittv3_lib::pitt_log::{cpr_artifact_entries, render_path_manifest};
 use pittv3_lib::uri_check::UriCheckReports;
 use zip::write::SimpleFileOptions;
@@ -744,7 +745,7 @@ pub fn pool_includes_ca_store(supplied: &[ExportEntry]) -> Option<Vec<u8>> {
 /// Whether these bytes are a CBOR trust anchor store, which is how both apps tell a store from a
 /// certificate wherever they accept either.
 fn is_ta_store(bytes: &[u8]) -> bool {
-    certval::TaSource::new_from_cbor(bytes).is_ok()
+    looks_like_cbor_store(bytes) && certval::TaSource::new_from_cbor(bytes).is_ok()
 }
 
 /// Whether these bytes are a CBOR CA store. See [`is_ta_store`].
@@ -753,7 +754,7 @@ fn is_ta_store(bytes: &[u8]) -> bool {
 /// partial path indices, so a store with bad indices reads as a certificate here and as a store
 /// there.
 fn is_ca_store(bytes: &[u8]) -> bool {
-    certval::CertSource::new_from_cbor(bytes).is_ok()
+    looks_like_cbor_store(bytes) && certval::CertSource::new_from_cbor(bytes).is_ok()
 }
 
 /// What a run needs to be reproduced by someone else.

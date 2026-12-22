@@ -1083,7 +1083,7 @@ fn multi_pass_build_dynamic() -> Result<(), Box<dyn std::error::Error>> {
     cmd.arg("--generate");
     cmd.assert()
         // a real network fetch happened (info-level log, emitted to stdout by default)...
-        .stdout(predicate::str::contains("Downloading http"))
+        .stdout(predicate::str::contains("Fetching http"))
         // ...and the build completed by serializing partial paths.
         .stdout(predicate::str::contains("partial paths"));
     assert!(p.exists());
