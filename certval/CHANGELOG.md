@@ -9,6 +9,10 @@ see the most recent entry.*
 ## [Unreleased]
 
 ### Fixed
+- Requires x509-cert 0.3.2, which corrects the IssuingDistributionPoint OID used in CRLs.
+- ML-DSA and SLH-DSA signatures that do not verify are logged at debug rather than error. Failure
+  is an expected answer when `is_self_signed` probes a CA-issued certificate; the caller reports
+  the outcome, as with the other verifiers.
 - Trust-anchor constraint enforcement preserves the caller's initial path-length limit when the
   anchor asserts none, and applies `TrustAnchorInfo` limits without truncating their `u32` values.
   Explicit anchor limits can still tighten the caller's limit; the default remains 15.
