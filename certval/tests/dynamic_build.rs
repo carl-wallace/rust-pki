@@ -784,3 +784,150 @@ async fn no_paths_carries_the_builders_reason() {
     assert!(found.tried.is_empty() && found.target_rejected.is_none());
     assert_eq!(found.no_paths, None);
 }
+
+// A pool that already holds the target's issuer, but not the link above it, has to chase the
+// issuer's own URIs: the target's caIssuers URI serves only what the pool holds, so the fetch adds
+// nothing. The chain is the certificateenroll.orc.com server certificate's under the FPKI,
+// collected 2026-12-22 (see `examples/eca_orphan_issuer/README.md`): Federal Common Policy CA G2
+// -> Federal Bridge CA G4 -> DoD Interoperability Root CA 2 -> ECA Root CA 5 -> WidePoint ECA 9
+// -> the server certificate. The stub serves each certificate at the caIssuers URI that names it.
+
+const ECA_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/examples/eca_orphan_issuer"
+);
+const ECA9_URI: &str = "http://crl-server.orc.com/caCerts/WIDEPOINTECA9.p7c";
+const ECA_ROOT_5_URI: &str = "http://crl.disa.mil/issuedto/ECAROOTCA5_IT.p7c";
+const IRCA_2_URI: &str = "http://crl.disa.mil/issuedto/DODINTEROPERABILITYROOTCA2_IT.p7c";
+const FBCA_G4_URI: &str = "http://repo.fpki.gov/bridge/caCertsIssuedTofbcag4.p7c";
+
+fn eca_read(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{ECA_DIR}/{name}")).unwrap()
+}
+
+/// Inside every certificate's validity: the server certificate's starts 2026-08-27 and ECA Root
+/// CA 5's ends 2027-05-08.
+fn eca_settings() -> CertificationPathSettings {
+    let mut cps = CertificationPathSettings::new();
+    cps.set_time_of_interest(TimeOfInterest::from_unix_secs(1_796_083_200).unwrap()); // 2026-12-01
+    cps.set_check_revocation_status(false);
+    cps
+}
+
+/// Federal Common Policy CA G2 as the only anchor, and a pool holding `names` and nothing else.
+fn eca_environment(cps: &CertificationPathSettings, names: &[&str]) -> PkiEnvironment {
+    let mut pe = PkiEnvironment::new();
+    pe.populate_5280_pki_environment();
+    let mut ta_source = TaSource::new();
+    ta_source.push(CertFile {
+        filename: "0-ta.der".to_string(),
+        bytes: eca_read("0-ta.der"),
+    });
+    ta_source.initialize().unwrap();
+    pe.add_trust_anchor_source(Box::new(ta_source));
+
+    let mut cert_source = CertSource::new();
+    for name in names {
+        cert_source.push(CertFile {
+            filename: name.to_string(),
+            bytes: eca_read(name),
+        });
+    }
+    cert_source.initialize(cps).unwrap();
+    cert_source.find_all_partial_paths(&pe, cps);
+    pe.set_certificate_source(cert_source);
+    pe
+}
+
+fn eca_target() -> PDVCertificate {
+    let mut ee = PDVCertificate::try_from(eca_read("5-target.der").as_slice()).unwrap();
+    ee.parse_extensions(EXTS_OF_INTEREST);
+    ee
+}
+
+fn serving_the_eca_chain() -> StubFetcher {
+    StubFetcher {
+        responses: BTreeMap::from([
+            (ECA9_URI.to_string(), eca_read("4.der")),
+            (ECA_ROOT_5_URI.to_string(), eca_read("3.der")),
+            (IRCA_2_URI.to_string(), eca_read("2.der")),
+            (FBCA_G4_URI.to_string(), eca_read("1.der")),
+        ]),
+        ..Default::default()
+    }
+}
+
+/// Every URI in `requested` is asked for once.
+fn assert_no_uri_fetched_twice(requested: &[String]) {
+    let mut seen = requested.to_vec();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(
+        seen.len(),
+        requested.len(),
+        "a URI was fetched twice: {requested:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_pooled_issuer_without_the_link_above_it_is_chased() {
+    // The pool holds WidePoint ECA 9 alone. The first pass finds no path, and its fetch has to
+    // include ECA 9's caIssuers URI alongside the target's, which serves ECA 9 again.
+    let cps = eca_settings();
+    let mut pe = eca_environment(&cps, &["4.der"]);
+    let mut fetcher = serving_the_eca_chain();
+
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &eca_target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
+
+    assert!(
+        found.is_valid(),
+        "expected a valid path, stopped with {:?}",
+        found.summary.map(|s| s.stop)
+    );
+    assert_eq!(found.valid_path().unwrap().path.intermediates.len(), 4);
+    assert_eq!(
+        fetcher.requested[..2],
+        [ECA9_URI.to_string(), ECA_ROOT_5_URI.to_string()]
+    );
+    assert_no_uri_fetched_twice(&fetcher.requested);
+    let summary = found.summary.unwrap();
+    assert_eq!(summary.certificates_added, 3);
+    assert_eq!(summary.stop, DynamicBuildStop::Definitive);
+}
+
+#[tokio::test]
+async fn the_chase_climbs_past_the_first_pooled_issuer() {
+    // The pool holds WidePoint ECA 9 and ECA Root CA 5, but not the DoD Interoperability Root CA
+    // 2 certificate above them. Chasing only the target's issuer would fetch ECA Root CA 5 again
+    // and stop; its own caIssuers URI is the one that leads anywhere.
+    let cps = eca_settings();
+    let mut pe = eca_environment(&cps, &["4.der", "3.der"]);
+    let mut fetcher = serving_the_eca_chain();
+
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &eca_target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
+
+    assert!(
+        found.is_valid(),
+        "expected a valid path, stopped with {:?}",
+        found.summary.map(|s| s.stop)
+    );
+    assert!(fetcher.requested.contains(&IRCA_2_URI.to_string()));
+    assert_no_uri_fetched_twice(&fetcher.requested);
+    assert_eq!(found.summary.unwrap().certificates_added, 2);
+}

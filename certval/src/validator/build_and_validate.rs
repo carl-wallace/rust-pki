@@ -42,7 +42,7 @@ use alloc::{string::String, vec, vec::Vec};
 
 use log::{debug, error, info};
 
-use crate::util::pdv_utilities::collect_uris_from_path;
+use crate::util::pdv_utilities::{collect_uris_from_path, collect_uris_from_prospective_issuers};
 use crate::validator::target_attempt::PathDiscoveryAttempt;
 use crate::{
     collect_uris_from_aia_and_sia, collect_uris_from_aia_and_sia_for_graph_build,
@@ -340,7 +340,8 @@ impl BuildAndValidate {
 
     /// Discovers the paths for `target` on this pass: skips a target already settled, asks the
     /// builder for the target's paths under `threshold`, settles a target the builder rejected, and
-    /// collects the target's own AIA and SIA URIs whenever it did not.
+    /// collects the target's own AIA and SIA URIs whenever it did not, and those of its prospective
+    /// issuers in the sources when no path was found.
     fn discover_paths(
         &self,
         pe: &PkiEnvironment,
@@ -373,14 +374,19 @@ impl BuildAndValidate {
 
         // Nothing to build from, or nothing found: the same outcome as no paths, with the error
         // handed back for the observer.
-        if let Err(e) = built {
-            debug!("No certification path for the target: {e:?}");
-            return PathDiscoveryAttempt::NoPaths(Some(e));
-        }
-        if paths.is_empty() {
-            return PathDiscoveryAttempt::NoPaths(None);
-        }
-        PathDiscoveryAttempt::Found(paths)
+        let error = match built {
+            Ok(()) if !paths.is_empty() => return PathDiscoveryAttempt::Found(paths),
+            Ok(()) => None,
+            Err(e) => {
+                debug!("No certification path for the target: {e:?}");
+                Some(e)
+            }
+        };
+        // The sources may already hold the target's issuer, or more of the chain, without the link
+        // that joins it to an anchor. Its URIs are what lead to that link; the target's own lead
+        // back to what is already held, and a fetch that adds nothing ends the run.
+        collect_uris_from_prospective_issuers(pe, target, uris);
+        PathDiscoveryAttempt::NoPaths(error)
     }
 
     /// One pass over every target against the sources registered on `pe`, with
