@@ -45,8 +45,11 @@ impl Stapler for NoStapler {
 /// A CRL is stapled at a position when it is in scope for that position's certificate, by the
 /// test CRL processing applies (CRL issuer, distribution points and scope), and current at the time
 /// of interest. Where several qualify, the newest by thisUpdate is stapled, the order revocation
-/// checking tries CRLs from its sources in. An OCSP response is matched by the `CertID` it answers
-/// about, through `covers_certificate`, so one response may answer for more than one position. A
+/// checking tries CRLs from its sources in. An OCSP response is stapled at a position when one of
+/// its `SingleResponse`s answers about that position's certificate, by the `CertID` comparison
+/// `covers_certificate` makes, and is current at the time of interest by the same test as a CRL.
+/// Where several qualify, the one with the newest thisUpdate is stapled. One response may answer for
+/// more than one position. A
 /// position that already carries a CRL or a response keeps it, and data that matches no position is
 /// stapled nowhere: the path is validated as though it had not been supplied, since it is about some
 /// other certificate.
@@ -58,9 +61,15 @@ pub struct StapledRevocationData {
     #[cfg(feature = "revocation")]
     crls: Vec<(crate::CrlInfo, Vec<u8>)>,
     #[cfg(feature = "revocation")]
-    ocsp_responses: Vec<(Vec<crate::ocsp::CertId>, Vec<u8>)>,
+    ocsp_responses: Vec<(Vec<crate::ocsp::SingleResponse>, Vec<u8>)>,
     #[cfg_attr(not(feature = "revocation"), allow(dead_code))]
     time_of_interest: TimeOfInterest,
+}
+
+/// An OCSP time as Unix seconds, the form `current` compares and CRL times are kept in.
+#[cfg(feature = "revocation")]
+fn unix_secs(time: &crate::ocsp::OcspGeneralizedTime) -> u64 {
+    time.0.to_unix_duration().as_secs()
 }
 
 impl StapledRevocationData {
@@ -93,8 +102,10 @@ impl StapledRevocationData {
         let parsed_responses = {
             let mut parsed = Vec::new();
             for bytes in ocsp_responses {
-                match crate::cert_ids_from_response(bytes.as_slice()) {
-                    Ok(ids) => parsed.push((ids, bytes.clone())),
+                match crate::revocation::ocsp_match::single_responses_from_response(
+                    bytes.as_slice(),
+                ) {
+                    Ok(single_responses) => parsed.push((single_responses, bytes.clone())),
                     Err(why) => {
                         error!("Failed to read a provided OCSP response for stapling: {why}")
                     }
@@ -137,7 +148,7 @@ impl StapledRevocationData {
             let found = self
                 .crls
                 .iter()
-                .filter(|(info, _)| self.current(info))
+                .filter(|(info, _)| self.current(info.this_update, info.next_update))
                 .filter(|(info, _)| crate::revocation::crl::crl_covers_cert(cert, info).is_ok())
                 .max_by_key(|(info, _)| info.this_update)
                 .map(|(_, bytes)| bytes.clone());
@@ -147,21 +158,22 @@ impl StapledRevocationData {
         }
     }
 
-    /// Whether a CRL could answer at the time of interest: issued by then and not yet superseded.
-    /// A CRL with no nextUpdate is left for revocation checking to judge against its maximum age.
+    /// Whether a CRL or OCSP response with these thisUpdate and nextUpdate values could answer at
+    /// the time of interest: issued by then and not yet superseded. One with no nextUpdate is left
+    /// for revocation checking to judge against its maximum age.
     #[cfg(feature = "revocation")]
-    fn current(&self, info: &crate::CrlInfo) -> bool {
+    fn current(&self, this_update: u64, next_update: Option<u64>) -> bool {
         let toi = self.time_of_interest;
         if toi.is_disabled() {
             return true;
         }
         let toi = toi.as_unix_secs();
-        info.this_update <= toi && info.next_update.is_none_or(|next| toi <= next)
+        this_update <= toi && next_update.is_none_or(|next| toi <= next)
     }
 
     #[cfg(feature = "revocation")]
     fn staple_ocsp_responses(&self, path: &mut CertificationPath) {
-        use crate::{covers_certificate, SubjectNameAndKey};
+        use crate::{cert_id_match, SubjectNameAndKey};
 
         let num_certs = path.intermediates.len() + 1;
         for pos in 0..num_certs {
@@ -184,10 +196,27 @@ impl StapledRevocationData {
             } else {
                 path.intermediates[pos - 1].as_ref()
             };
+            let serial = cert.decoded().tbs_certificate().serial_number();
             let found = self
                 .ocsp_responses
                 .iter()
-                .find(|(ids, _)| covers_certificate(ids, cert, issuer))
+                .filter_map(|(single_responses, bytes)| {
+                    single_responses
+                        .iter()
+                        .filter(|single_response| {
+                            self.current(
+                                unix_secs(&single_response.this_update),
+                                single_response.next_update.as_ref().map(unix_secs),
+                            )
+                        })
+                        .filter(|single_response| {
+                            cert_id_match(&single_response.cert_id, serial, issuer)
+                        })
+                        .map(|single_response| unix_secs(&single_response.this_update))
+                        .max()
+                        .map(|this_update| (this_update, bytes))
+                })
+                .max_by_key(|(this_update, _)| *this_update)
                 .map(|(_, bytes)| bytes.clone());
             if let Some(bytes) = found {
                 path.ocsp_responses[pos] = Some(bytes);
