@@ -931,3 +931,38 @@ async fn the_chase_climbs_past_the_first_pooled_issuer() {
     assert_no_uri_fetched_twice(&fetcher.requested);
     assert_eq!(found.summary.unwrap().certificates_added, 2);
 }
+
+#[tokio::test]
+async fn a_missing_grandparent_is_fetched_and_joins_the_pooled_chain_above_it() {
+    // The pool holds WidePoint ECA 9 and the chain above ECA Root CA 5 (DoD Interoperability Root
+    // CA 2 and Federal Bridge CA G4), but not ECA Root CA 5 itself. ECA 9's caIssuers URI serves it,
+    // and once added it joins the partial path IRCA 2 already has to the anchor: one fetch, one
+    // certificate, and nothing above it fetched again.
+    let cps = eca_settings();
+    let mut pe = eca_environment(&cps, &["4.der", "2.der", "1.der"]);
+    let mut fetcher = serving_the_eca_chain();
+
+    let found = build_and_validate(
+        &mut pe,
+        &cps,
+        &eca_target(),
+        StopAt::FirstValid,
+        &mut NoStapler,
+        &mut fetcher,
+    )
+    .await;
+
+    assert!(
+        found.is_valid(),
+        "expected a valid path, stopped with {:?}",
+        found.summary.map(|s| s.stop)
+    );
+    assert_eq!(found.valid_path().unwrap().path.intermediates.len(), 4);
+    assert_eq!(
+        fetcher.requested,
+        [ECA9_URI.to_string(), ECA_ROOT_5_URI.to_string()]
+    );
+    let summary = found.summary.unwrap();
+    assert_eq!(summary.attempts, 2);
+    assert_eq!(summary.certificates_added, 1);
+}
