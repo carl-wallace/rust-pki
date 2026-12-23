@@ -105,9 +105,9 @@ pub(crate) enum PathDiscoveryAttempt {
     /// Building rejected the target itself, for instance because it is not valid at the time of
     /// interest. No fetch can change that, so the target is now settled.
     Rejected(Error),
-    /// No path was found. The target's own AIA and SIA URIs were collected. The builder's error is
-    /// carried when it returned one rather than an empty list: for instance, no certificate source
-    /// set.
+    /// No path was found. The target's own AIA and SIA URIs were collected, and those of the
+    /// certificates in the sources that could sit above it. The builder's error is carried when it
+    /// returned one rather than an empty list: for instance, no certificate source set.
     NoPaths(Option<Error>),
     /// The paths found, not yet checked against those already tried.
     Found(Vec<CertificationPath>),

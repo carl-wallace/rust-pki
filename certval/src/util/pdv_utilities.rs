@@ -265,6 +265,36 @@ pub(crate) fn collect_uris_from_path(path: &crate::CertificationPath, uris: &mut
     }
 }
 
+/// Collects the AIA and SIA URIs of the certificates in `pe`'s certificate sources that could sit
+/// above `target`: those whose subject is the target's issuer, those whose subject is theirs, and
+/// so on up to a self-issued certificate. The target's own are not included; `discover_paths`
+/// collects those.
+///
+/// A certificate a source held before a dynamic building run, and that no built path reaches, is
+/// otherwise never a source of URIs. The target's caIssuers URI then serves that same certificate
+/// again, the fetch adds nothing, and the run stops one link short of the certificate above it:
+/// a pool holding the target's issuer finds no path where an empty one would.
+pub(crate) fn collect_uris_from_prospective_issuers(
+    pe: &PkiEnvironment,
+    target: &PDVCertificate,
+    uris: &mut Vec<String>,
+) {
+    let mut visited: Vec<&[u8]> = Vec::new();
+    let mut names = alloc::vec![target.decoded().tbs_certificate().issuer()];
+    while let Some(name) = names.pop() {
+        for ca in pe.get_cert_by_name(name) {
+            if visited.contains(&ca.as_bytes()) {
+                continue;
+            }
+            visited.push(ca.as_bytes());
+            collect_uris_from_aia_and_sia(ca, uris);
+            if !is_self_issued(ca.decoded()) {
+                names.push(ca.decoded().tbs_certificate().issuer());
+            }
+        }
+    }
+}
+
 /// `collect_crl_dp_uris` collects unique URIs from the full names of the CRL distribution points
 /// extension of the presented certificate and returns them via the `uris` parameter.
 ///
