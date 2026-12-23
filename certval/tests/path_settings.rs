@@ -80,3 +80,35 @@ fn a_settings_file_naming_a_retired_setting_still_loads() {
     assert!(!cps.get_check_crls());
     assert!(cps.0.contains_key("psCrlGracePeriodsAsLastResort"));
 }
+
+// A null flag overrides the old entries left behind after a disjoint
+// intersection. Excluding an empty list, in contrast, excludes nothing.
+#[test]
+fn permitted_subtrees_preserve_all_empty_intersections() {
+    use certval::NameConstraintsSet;
+    use std::collections::BTreeMap;
+
+    let mut cps = CertificationPathSettings::new();
+    let nulls = NameConstraintsSet {
+        dns_name_null: true,
+        rfc822_name_null: true,
+        ip_address_null: true,
+        directory_name_null: true,
+        uniform_resource_identifier_null: true,
+        ..Default::default()
+    };
+    cps.set_initial_permitted_subtrees_from_set(&nulls).unwrap();
+    let saved = cps.get_initial_permitted_subtrees().unwrap();
+    assert_eq!(saved.dns_name, Some(vec![]));
+    cps.set_initial_excluded_subtrees(saved);
+    assert_eq!(
+        cps.get_initial_permitted_subtrees_with_default_as_set(&mut BTreeMap::new())
+            .unwrap(),
+        nulls
+    );
+    assert_eq!(
+        cps.get_initial_excluded_subtrees_with_default_as_set(&mut BTreeMap::new())
+            .unwrap(),
+        NameConstraintsSet::default()
+    );
+}

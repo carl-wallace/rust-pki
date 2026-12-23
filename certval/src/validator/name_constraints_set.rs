@@ -12,7 +12,7 @@ use core::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 // IP-address name-constraint processing uses core::net (stable since 1.77) plus the cidr crate
-// built without its std feature; URI host extraction is hand-rolled (see uri_host) — so all five
+// built without its std feature; URI host extraction is hand-rolled (see uri_dns_host) — so all five
 // supported name-constraint forms are no_std.
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -37,93 +37,100 @@ use crate::{buffer_to_hex, util::pdv_utilities::*, Error, Result};
 /// OID for uid attribute from RFC4519: 0.9.2342.19200300.100.1.1
 pub const UID: ObjectIdentifier = ObjectIdentifier::new_unwrap("0.9.2342.19200300.100.1.1");
 
-/// The host of a URI, as name-constraint matching reads it.
-#[derive(Debug, PartialEq)]
-enum UriHost<'a> {
-    /// The host of the URI's authority.
-    Host(&'a str),
-    /// The URI has no authority: a scheme-only or opaque URI such as `mailto:` or `urn:`. It is
-    /// within no permitted URI subtree and no excluded one.
-    NoAuthority,
-    /// The URI has an authority whose host cannot be read unambiguously. It is within no permitted
-    /// URI subtree and within every excluded one.
-    Unreadable,
-}
-
-/// Extracts the authority host from a URI string for name-constraint matching — no_std, replacing
-/// the `url` crate for this narrow purpose. Skips the scheme up to `://`, takes the authority up to
-/// the first `/`, `?` or `#`, drops a `userinfo@` prefix and a `:port` suffix, and unwraps a
-/// bracketed `[IPv6]` literal.
+/// Returns the DNS host used for URI name constraints. With any URI
+/// constraint in force, RFC 5280 section 4.2.1.10 requires rejection
+/// unless the URI has an authority with a fully qualified DNS host.
+/// Both callers skip this check for an unconstrained URI.
 ///
-/// The authority is unreadable when it holds a character RFC 3986 3.2 does not admit unencoded
-/// (a parser that treats `\` as `/` would find a different host), more than one '@', or a host that
-/// is empty, percent-encoded or ends in a period.
-fn uri_host(uri: &str) -> UriHost<'_> {
-    let Some((_, after_scheme)) = uri.split_once("://") else {
-        return UriHost::NoAuthority;
-    };
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(after_scheme);
-    // unreserved, pct-encoded, sub-delims, ':', '@', and the brackets of an IP literal
-    let admitted = |c: char| c.is_ascii_alphanumeric() || "-._~%!$&'()*+,;=:@[]".contains(c);
+/// This is a no_std check of the scheme and host, not a general URI parser.
+fn uri_dns_host(uri: &str) -> Option<&str> {
+    // RFC 3986 section 3 places the authority immediately after the
+    // scheme. A later "://" can occur inside an opaque URI or query.
+    let (scheme, rest) = uri.split_once(':')?;
+    let mut bytes = scheme.bytes();
+    if !bytes.next()?.is_ascii_alphabetic()
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    {
+        return None;
+    }
+    let authority = rest.strip_prefix("//")?.split(['/', '?', '#']).next()?;
+
+    // Reject ambiguous userinfo and characters such as a backslash that
+    // different URI readers might interpret as an authority delimiter.
+    // A bracketed IP literal cannot supply a DNS name either.
+    let admitted = |c: char| c.is_ascii_alphanumeric() || "-._~%!$&'()*+,;=:@".contains(c);
     if !authority.chars().all(admitted) || authority.matches('@').count() > 1 {
-        return UriHost::Unreadable;
+        return None;
     }
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority);
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        // bracketed IPv6 literal, e.g. [::1]:443
-        match rest.split_once(']') {
-            Some((h, _)) => h,
-            None => return UriHost::Unreadable,
-        }
-    } else {
-        host_port
-            .split_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(host_port)
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = match host_port.split_once(':') {
+        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some(_) => return None,
+        None => host_port,
     };
-    if host.is_empty() || host.contains('%') || host.ends_with('.') {
-        UriHost::Unreadable
-    } else {
-        UriHost::Host(host)
+
+    // An IPv4 address also passes the DNS label syntax test. Exclude
+    // it explicitly. Each label occupies one length byte and at most
+    // 63 octets. Removing the final root and first length octets from
+    // the 255-octet wire limit leaves 253 in dotted presentation.
+    if host.len() > 253 || host.parse::<Ipv4Addr>().is_ok() {
+        return None;
     }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+    }
+    Some(host)
 }
 
 #[test]
-fn uri_host_extracts_authority() {
+fn uri_dns_host_reads_only_dns_hosts() {
     assert_eq!(
-        uri_host("http://testserver.testcertificates.gov/index.html"),
-        UriHost::Host("testserver.testcertificates.gov")
+        uri_dns_host("http://testserver.testcertificates.gov/index.html"),
+        Some("testserver.testcertificates.gov")
     );
-    // userinfo + port are stripped
     assert_eq!(
-        uri_host("https://user:pass@host.example.com:8443/p?q#f"),
-        UriHost::Host("host.example.com")
+        uri_dns_host("https://user:pass@host.example.com:8443/p?q#f"),
+        Some("host.example.com")
     );
-    // bracketed IPv6 literal, port dropped
     assert_eq!(
-        uri_host("http://[2001:db8::1]:443/x"),
-        UriHost::Host("2001:db8::1")
+        uri_dns_host("http://host.example.com"),
+        Some("host.example.com")
     );
-    // no path/query/fragment
     assert_eq!(
-        uri_host("http://host.example.com"),
-        UriHost::Host("host.example.com")
+        uri_dns_host("s+1://a-b.example?q=https://other.example/"),
+        Some("a-b.example")
     );
-    // no authority
-    assert_eq!(uri_host("mailto:user@example.com"), UriHost::NoAuthority);
-    // an authority with no readable host
-    assert_eq!(uri_host("http://"), UriHost::Unreadable);
-    assert_eq!(uri_host("http://[::1/x"), UriHost::Unreadable);
-    assert_eq!(uri_host("http://a\\@b.example.com/"), UriHost::Unreadable);
-    assert_eq!(uri_host("http://a@b@c.example.com/"), UriHost::Unreadable);
-    assert_eq!(uri_host("http://example.com./"), UriHost::Unreadable);
-    assert_eq!(uri_host("http://ex%61mple.com/"), UriHost::Unreadable);
+    // Underscores occur in real names, e.g. SPIFFE trust domains.
+    assert_eq!(
+        uri_dns_host("spiffe://my_domain.example/workload"),
+        Some("my_domain.example")
+    );
+    for invalid in [
+        "mailto:user@example.com",
+        "urn:example:https://host.example.com/",
+        "http://192.0.2.1/",
+        "http://[2001:db8::1]:443/x",
+        "http://",
+        "http://[::1/x",
+        r"http://a\@b.example.com/",
+        "http://a@b@c.example.com/",
+        "http://example.com./",
+        "http://ex%61mple.com/",
+        "http://a..example.com/",
+        "https://-a.example.com/",
+        "https://a.example.com:bad/",
+    ] {
+        assert_eq!(uri_dns_host(invalid), None, "{invalid}");
+    }
 }
 
 /// The `NameConstraintsSet` structure is used to define inputs for path validation, i.e.,
@@ -407,7 +414,7 @@ impl NameConstraintsSet {
 
                         // Extract the SAN URI's host once; it does not vary across the permitted
                         // subtrees compared below.
-                        if let UriHost::Host(host) = uri_host(uri_san.as_str()) {
+                        if let Some(host) = uri_dns_host(uri_san.as_str()) {
                             for gn_state in &self.uniform_resource_identifier {
                                 if let GeneralName::UniformResourceIdentifier(uri_state) =
                                     &gn_state.base
@@ -610,20 +617,18 @@ impl NameConstraintsSet {
 
                         // Extract the SAN URI's host once; it does not vary across the excluded
                         // subtrees compared below.
-                        match uri_host(uri_san.as_str()) {
-                            UriHost::Host(host) => {
-                                for gn_state in &self.uniform_resource_identifier {
-                                    if let GeneralName::UniformResourceIdentifier(uri_state) =
-                                        &gn_state.base
-                                    {
-                                        if descended_from_host(uri_state, host, true) {
-                                            return true;
-                                        }
-                                    }
+                        let Some(host) = uri_dns_host(uri_san.as_str()) else {
+                            // An excluded-only constraint also requires a DNS host.
+                            return true;
+                        };
+                        for gn_state in &self.uniform_resource_identifier {
+                            if let GeneralName::UniformResourceIdentifier(uri_state) =
+                                &gn_state.base
+                            {
+                                if descended_from_host(uri_state, host, true) {
+                                    return true;
                                 }
                             }
-                            UriHost::Unreadable => return true,
-                            UriHost::NoAuthority => {}
                         }
                     }
                     #[allow(unused_variables)]
