@@ -209,7 +209,10 @@ pub static PS_INITIAL_INHIBIT_ANY_POLICY_INDICATOR: &str = "psInitialInhibitAnyP
 pub static PS_INITIAL_POLICY_SET: &str = "psInitialPolicySet";
 
 /// `PS_INITIAL_PERMITTED_SUBTREES` is used to retrieve a NameConstraints value from a [`CertificationPathSettings`]
-/// object. This corresponds to the initial-permitted-subtrees value described in
+/// object. For each supported name form, an absent list leaves that form unconstrained.
+/// A present but empty list permits no names of that form. This distinction preserves the
+/// intersection with trust anchor permissions across RFC 5937 initialization.
+/// This corresponds to the initial-permitted-subtrees value described in
 /// [RFC 5280 Section 6.1.1]: <https://datatracker.ietf.org/doc/html/rfc5280#section-6.1.1>.
 pub static PS_INITIAL_PERMITTED_SUBTREES: &str = "psInitialPermittedSubtrees";
 
@@ -564,18 +567,23 @@ impl CertificationPathSettings {
         &self,
         bufs: &mut BTreeMap<String, Vec<Vec<u8>>>,
     ) -> Result<Option<NameConstraintsSet>> {
-        if self.0.contains_key(PS_INITIAL_PERMITTED_SUBTREES) {
-            return match &self.0[PS_INITIAL_PERMITTED_SUBTREES] {
-                CertificationPathProcessingTypes::NameConstraintsSettings(ncs) => {
-                    match name_constraints_settings_to_name_constraints_set(ncs, bufs) {
-                        Ok(nc) => Ok(Some(nc)),
-                        Err(e) => Err(e),
-                    }
-                }
-                _ => Ok(None),
-            };
-        }
-        Ok(None)
+        let Some(CertificationPathProcessingTypes::NameConstraintsSettings(ncs)) =
+            self.0.get(PS_INITIAL_PERMITTED_SUBTREES)
+        else {
+            return Ok(None);
+        };
+        let mut set = name_constraints_settings_to_name_constraints_set(ncs, bufs)?;
+        // The shared decoder also serves excluded subtrees, where an empty
+        // list excludes nothing. Only permitted subtrees need these flags.
+        set.dns_name_null = ncs.dns_name.as_ref().is_some_and(Vec::is_empty);
+        set.rfc822_name_null = ncs.rfc822_name.as_ref().is_some_and(Vec::is_empty);
+        set.directory_name_null = ncs.directory_name.as_ref().is_some_and(Vec::is_empty);
+        set.ip_address_null = ncs.ip_address.as_ref().is_some_and(Vec::is_empty);
+        set.uniform_resource_identifier_null = ncs
+            .uniform_resource_identifier
+            .as_ref()
+            .is_some_and(Vec::is_empty);
+        Ok(Some(set))
     }
 
     /// `get_initial_permitted_subtrees_with_default_as_set` retrieves the `PS_INITIAL_PERMITTED_SUBTREES` value from a
@@ -586,18 +594,9 @@ impl CertificationPathSettings {
         &self,
         bufs: &mut BTreeMap<String, Vec<Vec<u8>>>,
     ) -> Result<NameConstraintsSet> {
-        if self.0.contains_key(PS_INITIAL_PERMITTED_SUBTREES) {
-            return match &self.0[PS_INITIAL_PERMITTED_SUBTREES] {
-                CertificationPathProcessingTypes::NameConstraintsSettings(ncs) => {
-                    match name_constraints_settings_to_name_constraints_set(ncs, bufs) {
-                        Ok(nc) => Ok(nc),
-                        Err(e) => Err(e),
-                    }
-                }
-                _ => Ok(NameConstraintsSet::default()),
-            };
-        }
-        Ok(NameConstraintsSet::default())
+        Ok(self
+            .get_initial_permitted_subtrees_as_set(bufs)?
+            .unwrap_or_default())
     }
 
     /// `get_initial_permitted_subtrees_with_default` retrieves the `PS_INITIAL_PERMITTED_SUBTREES` value
@@ -630,12 +629,26 @@ impl CertificationPathSettings {
         &mut self,
         ncs: &NameConstraintsSet,
     ) -> Result<()> {
-        self.0.insert(
-            PS_INITIAL_PERMITTED_SUBTREES.to_string(),
-            CertificationPathProcessingTypes::NameConstraintsSettings(
-                name_constraints_set_to_name_constraints_settings(ncs)?,
-            ),
-        );
+        let mut settings = name_constraints_set_to_name_constraints_settings(ncs)?;
+        // A disjoint intersection sets the flag but can leave the old
+        // subtrees in the vector. The flag takes precedence over those
+        // entries. Use the same empty-list convention as PITTv3 reports.
+        if ncs.dns_name_null {
+            settings.dns_name = Some(vec![]);
+        }
+        if ncs.rfc822_name_null {
+            settings.rfc822_name = Some(vec![]);
+        }
+        if ncs.directory_name_null {
+            settings.directory_name = Some(vec![]);
+        }
+        if ncs.ip_address_null {
+            settings.ip_address = Some(vec![]);
+        }
+        if ncs.uniform_resource_identifier_null {
+            settings.uniform_resource_identifier = Some(vec![]);
+        }
+        self.set_initial_permitted_subtrees(settings);
         Ok(())
     }
 

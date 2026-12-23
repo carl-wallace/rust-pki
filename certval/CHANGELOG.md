@@ -16,6 +16,17 @@ see the most recent entry.*
 - Trust-anchor constraint enforcement preserves the caller's initial path-length limit when the
   anchor asserts none, and applies `TrustAnchorInfo` limits without truncating their `u32` values.
   Explicit anchor limits can still tighten the caller's limit; the default remains 15.
+- Dynamic path building no longer reports no path when the certificate pool holds the target's
+  issuer but not a certificate above it. The AIA and SIA URIs of the pool certificates above the
+  target are now collected for the next fetch.
+- `StapledRevocationData` staples the OCSP response whose matching `SingleResponse` is current at
+  the time of interest and newest by thisUpdate, rather than the first response that matches.
+- When trust-anchor and caller permitted subtrees are disjoint for a name form, names of that form
+  are rejected. The empty intersection was lost when saved to settings, restoring the caller's
+  subtrees (RFC 5937 section 3.2).
+- A URI constraint, permitted or excluded, rejects a URI without an authority holding a DNS host
+  name, including URNs and IP literals, as RFC 5280 section 4.2.1.10 requires. The authority must
+  follow the scheme directly, so a later `://` cannot supply a host.
 
 ### Added
 - A default-enabled `rustcrypto` feature for the bundled hashing and signature-verification
@@ -49,6 +60,12 @@ see the most recent entry.*
   guarantee its exclusion from the final graph.
 - See the README's provider-selection examples for default builds, explicit bundled
   callbacks with defaults disabled, and application-provided callbacks.
+- In `PS_INITIAL_PERMITTED_SUBTREES`, an empty list for a name form now permits no names of that
+  form; it previously left the form unconstrained. Omit the form, or use `null`, to leave it
+  unconstrained. Empty excluded lists still exclude nothing.
+- Under a URI name constraint, host labels may contain only letters, digits, hyphens and
+  underscores. Empty or over-long labels, labels beginning or ending with a hyphen, and
+  non-numeric ports are rejected. Unconstrained URIs are unaffected.
 
 ## [0.2.0-rc.6] - 2026-12-11
 
