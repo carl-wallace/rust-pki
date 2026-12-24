@@ -54,6 +54,38 @@ use crate::{
 
 use core::time::Duration;
 
+/// The certificate source, taken off the environment for one fetch, and put back when this is
+/// dropped.
+///
+/// A fetcher takes the environment shared and the source mutably, and the source is a field of the
+/// environment, so the two can only be lent at once with the source taken off. Putting it back in
+/// `drop` keeps it registered however the fetch ends: completed, with the run's future dropped at
+/// the fetch's `.await` (a timeout or `select!` around `run`), or with the fetcher panicking.
+struct TakenSource<'a> {
+    pe: &'a mut PkiEnvironment,
+    pool: CertSource,
+}
+
+impl<'a> TakenSource<'a> {
+    /// Takes the certificate source off `pe`, or returns `None` when none is set.
+    fn take(pe: &'a mut PkiEnvironment) -> Option<Self> {
+        let pool = pe.take_certificate_source()?;
+        Some(Self { pe, pool })
+    }
+
+    /// The environment, shared, and the source, mutably: what a fetch and a partial-path search take.
+    fn parts(&mut self) -> (&PkiEnvironment, &mut CertSource) {
+        (&*self.pe, &mut self.pool)
+    }
+}
+
+impl Drop for TakenSource<'_> {
+    fn drop(&mut self) {
+        self.pe
+            .set_certificate_source(core::mem::take(&mut self.pool));
+    }
+}
+
 /// One path a [`BuildAndValidate`] run validated, and what validating it concluded.
 pub struct PathRecord<'a> {
     /// Which of the run's targets the path is for: its position in the slice the run was given.
@@ -232,6 +264,7 @@ impl BuildAndValidate {
             stop: DynamicBuildStop::PathLengthLimit,
         };
         let last_pass = usize::from(PS_MAX_PATH_LENGTH_CONSTRAINT - 2);
+        let max_fetched_certs = cps.get_max_aia_sia_certs();
 
         for pass in 0..=last_pass {
             // The source as the pass found it. On the first pass the threshold is zero, so every path is
@@ -244,6 +277,15 @@ impl BuildAndValidate {
                     summary.stop = DynamicBuildStop::NoNewUris;
                     break;
                 }
+                // The passes bound how many fetches there are, not how much each one brings back.
+                if summary.certificates_added as u64 >= max_fetched_certs {
+                    info!(
+                        "Dynamic building fetched {} certificate(s), reaching the configured maximum ({max_fetched_certs}); stopping",
+                        summary.certificates_added
+                    );
+                    summary.stop = DynamicBuildStop::FetchLimit;
+                    break;
+                }
                 if pe.certificate_source().is_none() {
                     summary.stop = DynamicBuildStop::NoCertificateSource;
                     break;
@@ -252,47 +294,54 @@ impl BuildAndValidate {
                     summary.stop = DynamicBuildStop::MultipleCertificateSources;
                     break;
                 }
-                let Some(mut pool) = pe.take_certificate_source() else {
-                    summary.stop = DynamicBuildStop::NoCertificateSource;
-                    break;
-                };
                 let fresh = &uris[uris_fetched..];
                 summary.uris_requested += fresh.len();
-                let fetched = fetcher.fetch(pe, fresh, &mut pool).await;
-                uris_fetched = uris.len();
 
-                // Whatever the fetch appended is parsed and searched even when the fetch then failed, so
-                // that the source left registered is always a consistent one: every buffer parsed and
-                // the partial paths covering all of them, which is what serializing it as a store needs.
-                // CertificateFetcher is public and holds `&mut CertSource`, so a fetcher can replace
-                // or shrink the pool; that is counted as nothing added rather than underflowing.
-                let added = pool.len().saturating_sub(pool_before);
-                summary.certificates_added += added;
-                if 0 < added {
-                    info!("Pass {pass} added {added} certificate(s) to the pool");
-                    // Parses only what was appended since the last call, then reindexes. A certificate
-                    // that does not parse or is not valid at the time of interest is not an error here:
-                    // `initialize` logs it and records it as unusable. An error means the source itself
-                    // is in an unknown state, and nothing can be built on that.
-                    if let Err(e) = pool.initialize(cps) {
-                        error!(
-                            "CertSource::initialize failed after pass {pass}: {e}; stopping, and the pool is not usable"
-                        );
-                        pe.set_certificate_source(pool);
-                        summary.stop = DynamicBuildStop::PoolInvalid(e);
+                // The source is back on the environment when `taken` goes out of scope at the end of
+                // this block, by the `break` below, or with the run's future dropped mid-fetch.
+                let (fetched, added) = {
+                    let Some(mut taken) = TakenSource::take(pe) else {
+                        summary.stop = DynamicBuildStop::NoCertificateSource;
                         break;
+                    };
+                    let (pe, pool) = taken.parts();
+                    let fetched = fetcher.fetch(pe, fresh, pool).await;
+                    uris_fetched = uris.len();
+
+                    // Whatever the fetch appended is parsed and searched even when the fetch then
+                    // failed, so that the source left registered is always a consistent one: every
+                    // buffer parsed and the partial paths covering all of them, which is what
+                    // serializing it as a store needs. CertificateFetcher is public and holds
+                    // `&mut CertSource`, so a fetcher can replace or shrink the pool; that is counted
+                    // as nothing added rather than underflowing.
+                    let added = pool.len().saturating_sub(pool_before);
+                    summary.certificates_added += added;
+                    if 0 < added {
+                        info!("Pass {pass} added {added} certificate(s) to the pool");
+                        // Parses only what was appended since the last call, then reindexes. A
+                        // certificate that does not parse or is not valid at the time of interest is
+                        // not an error here: `initialize` logs it and records it as unusable. An
+                        // error means the source itself is in an unknown state, and nothing can be
+                        // built on that.
+                        if let Err(e) = pool.initialize(cps) {
+                            error!(
+                                "CertSource::initialize failed after pass {pass}: {e}; stopping, and the pool is not usable"
+                            );
+                            summary.stop = DynamicBuildStop::PoolInvalid(e);
+                            break;
+                        }
+                        // Only the paths through what was appended are searched for; the source's
+                        // existing paths stay as they are. The search reads the source it is given,
+                        // not the environment's.
+                        pool.expand_partial_paths(pe, cps);
+                        collect_uris_from_aia_and_sia_for_graph_build(
+                            pool.certs(),
+                            &mut uris,
+                            pool_before,
+                        );
                     }
-                    // Only the paths through what was appended are searched for; the source's
-                    // existing paths stay as they are. The search reads the source it is given,
-                    // not the environment's.
-                    pool.expand_partial_paths(pe, cps);
-                    collect_uris_from_aia_and_sia_for_graph_build(
-                        pool.certs(),
-                        &mut uris,
-                        pool_before,
-                    );
-                }
-                pe.set_certificate_source(pool);
+                    (fetched, added)
+                };
 
                 if let Err(e) = fetched {
                     error!("Failed to fetch fresh URIs with {e:?}");

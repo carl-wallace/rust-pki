@@ -27,8 +27,13 @@ see the most recent entry.*
 - A URI constraint, permitted or excluded, rejects a URI without an authority holding a DNS host
   name, including URNs and IP literals, as RFC 5280 section 4.2.1.10 requires. The authority must
   follow the scheme directly, so a later `://` cannot supply a host.
+- `HttpCertificateFetcher` re-reads the URI blocklist before each fetch, so entries CRL retrieval
+  adds during a run are no longer erased, and writes its state files only when a fetch changes them.
 
 ### Added
+- Dynamic building stops with `DynamicBuildStop::FetchLimit` once its fetches have added
+  `PS_MAX_AIA_SIA_CERTS` certificates. Certificates the pool held when the run began are not
+  counted.
 - A default-enabled `rustcrypto` feature for the bundled hashing and signature-verification
   callbacks. Applications can omit it and register their own callbacks while retaining
   format parsers and internal identifier/cache hashing.
