@@ -312,9 +312,9 @@ async fn a_target_rejected_while_building_is_settled() {
 }
 
 #[tokio::test]
-async fn the_http_fetcher_adds_the_download_folder_once_and_saves_its_state() {
+async fn the_http_fetcher_adds_the_download_folder_once_and_writes_no_unchanged_state() {
     // No URIs are fetched, so nothing goes to the network; what is exercised is the pickup of what an
-    // earlier run left in the folder, and the state files written back after a fetch.
+    // earlier run left in the folder, and that a fetch which changes no state writes no state file.
     let cps = settings();
     let pe = environment();
     let folder = tempfile::tempdir().unwrap();
@@ -330,14 +330,46 @@ async fn the_http_fetcher_adds_the_download_folder_once_and_saves_its_state() {
 
     fetcher.fetch(&pe, &[], &mut cert_source).await.unwrap();
     assert_eq!(cert_source.len(), 1);
-    assert!(std::path::Path::new(&last_modified_map_file(folder_name)).exists());
-    assert!(std::path::Path::new(&uri_blocklist_file(folder_name)).exists());
+    assert!(!std::path::Path::new(&last_modified_map_file(folder_name)).exists());
+    assert!(!std::path::Path::new(&uri_blocklist_file(folder_name)).exists());
 
     // Turned off, the folder is not read at all.
     let mut fetcher = HttpCertificateFetcher::with_download_folder(&cps, folder_name, false);
     let mut cert_source = CertSource::new();
     fetcher.add_downloaded_certs(&pe, &mut cert_source);
     assert!(cert_source.is_empty());
+}
+
+#[tokio::test]
+async fn the_http_fetcher_keeps_blocklist_entries_added_during_a_run() {
+    // CRL retrieval records a dead distribution point straight to the blocklist file between
+    // fetches. A fetch that blocklists a URI of its own writes the whole file, and once wrote it from
+    // the copy it read at construction, which erased such entries.
+    let cps = settings();
+    let pe = environment();
+    let folder = tempfile::tempdir().unwrap();
+    let folder_name = folder.path().to_str().unwrap();
+    let blocklist_file = uri_blocklist_file(folder_name);
+
+    let mut fetcher = HttpCertificateFetcher::with_download_folder(&cps, folder_name, false);
+    let dead_crl_dp = "http://crl.invalid/dead.crl";
+    add_to_blocklist_file(
+        &blocklist_file,
+        dead_crl_dp,
+        std::time::Duration::from_secs(3600),
+    );
+
+    // Port 9 (discard) on the loopback address: refused at once, so the fetch blocklists it and
+    // writes the file.
+    let dead_aia = "http://127.0.0.1:9/ca.p7c".to_string();
+    let mut cert_source = CertSource::new();
+    fetcher
+        .fetch(&pe, core::slice::from_ref(&dead_aia), &mut cert_source)
+        .await
+        .unwrap();
+    let blocklist = read_blocklist(&blocklist_file);
+    assert!(blocklist.contains_key(&dead_aia));
+    assert!(blocklist.contains_key(dead_crl_dp));
 }
 
 #[tokio::test]

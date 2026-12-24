@@ -24,8 +24,9 @@ use crate::*;
 /// - [`with_download_folder`](Self::with_download_folder) also keeps what one run learned for the
 ///   next. Fetched certificates are saved to the folder; the last-modified map, which lets an
 ///   unchanged resource be answered from the saved copy, and the blocklist are read from it when the
-///   fetcher is created and written back after every fetch; and the certificates earlier runs saved
-///   there are added to the pool on the first fetch.
+///   fetcher is created and written back after a fetch that changes them, and the blocklist is read
+///   again before every fetch, so entries other writers add to it during a run are kept; and the
+///   certificates earlier runs saved there are added to the pool on the first fetch.
 ///
 /// Either form does a complete dynamic build. The folder changes what carries over between runs, not
 /// what one run can find.
@@ -113,23 +114,26 @@ impl HttpCertificateFetcher {
         }
     }
 
-    /// Writes the last-modified map and the blocklist back to the download folder. Failures are
-    /// logged rather than returned: losing them costs the next run some refetching, not this one its
-    /// result.
-    fn save_state(&self) {
+    /// Writes the last-modified map and the blocklist back to the download folder, each only when a
+    /// fetch changed it. Failures are logged rather than returned: losing them costs the next run
+    /// some refetching, not this one its result.
+    fn save_state(&self, last_modified_map_changed: bool, blocklist_changed: bool) {
         let Some(folder) = &self.download_folder else {
             return;
         };
-        let saves = [
-            (
+        let mut saves = vec![];
+        if last_modified_map_changed {
+            saves.push((
                 last_modified_map_file(folder),
                 serde_json::to_string(&self.last_modified_map),
-            ),
-            (
+            ));
+        }
+        if blocklist_changed {
+            saves.push((
                 uri_blocklist_file(folder),
                 serde_json::to_string(&self.blocklist),
-            ),
-        ];
+            ));
+        }
         for (file, json) in saves {
             match json {
                 Ok(json) => {
@@ -152,6 +156,14 @@ impl CertificateFetcher for HttpCertificateFetcher {
         cert_source: &mut CertSource,
     ) -> Result<()> {
         self.add_downloaded_certs(pe, cert_source);
+        // Other writers add to the blocklist file between fetches: CRL retrieval records a dead
+        // distribution point there. The file holds every entry this copy does, as the last fetch
+        // wrote them, so reading it again picks theirs up rather than erasing them on the save.
+        if let Some(folder) = &self.download_folder {
+            self.blocklist = read_blocklist(&uri_blocklist_file(folder));
+        }
+        let last_modified_map_as_read = self.last_modified_map.clone();
+        let blocklist_as_read = self.blocklist.clone();
 
         let r = fetch_to_buffer(
             pe,
@@ -168,7 +180,10 @@ impl CertificateFetcher for HttpCertificateFetcher {
             self.blocklist_ttl,
         )
         .await;
-        self.save_state();
+        self.save_state(
+            self.last_modified_map != last_modified_map_as_read,
+            self.blocklist != blocklist_as_read,
+        );
         r
     }
 }
