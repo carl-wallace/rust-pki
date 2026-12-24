@@ -264,6 +264,7 @@ impl BuildAndValidate {
             stop: DynamicBuildStop::PathLengthLimit,
         };
         let last_pass = usize::from(PS_MAX_PATH_LENGTH_CONSTRAINT - 2);
+        let max_fetched_certs = cps.get_max_aia_sia_certs();
 
         for pass in 0..=last_pass {
             // The source as the pass found it. On the first pass the threshold is zero, so every path is
@@ -274,6 +275,15 @@ impl BuildAndValidate {
             if 0 < pass {
                 if uris_fetched == uris.len() {
                     summary.stop = DynamicBuildStop::NoNewUris;
+                    break;
+                }
+                // The passes bound how many fetches there are, not how much each one brings back.
+                if summary.certificates_added as u64 >= max_fetched_certs {
+                    info!(
+                        "Dynamic building fetched {} certificate(s), reaching the configured maximum ({max_fetched_certs}); stopping",
+                        summary.certificates_added
+                    );
+                    summary.stop = DynamicBuildStop::FetchLimit;
                     break;
                 }
                 if pe.certificate_source().is_none() {

@@ -85,6 +85,12 @@ pub enum DynamicBuildStop {
     /// [`PS_MAX_PATH_LENGTH_CONSTRAINT`] certificates could need, one per intermediate, so a further
     /// fetch could only add certificates that no acceptable path has room for.
     PathLengthLimit,
+    /// The run's fetches had added [`PS_MAX_AIA_SIA_CERTS`] certificates to the pool, so no further
+    /// fetch was made. This bounds a responder that answers every fetch with certificates naming
+    /// URIs not yet fetched. Only what the run fetched counts, not what the pool held when the run
+    /// began, and the count is checked before each fetch, so the last fetch can take it past the
+    /// limit.
+    FetchLimit,
 }
 
 /// What the building loop of a [`BuildAndValidate`] run did.

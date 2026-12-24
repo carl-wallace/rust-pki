@@ -423,7 +423,10 @@ pub static PS_REVOCATION_CACHE_LIFETIME_DEFAULT: Duration = Duration::from_secs(
 /// (each pointing at another URI), so the fetch loop would otherwise never reach a fixed point and
 /// would grow the certificate store without bound (which in turn feeds partial-path enumeration).
 /// When the store reaches this many certificates, collection halts and graph building proceeds with
-/// what has been gathered. The default is [`PS_MAX_AIA_SIA_CERTS_DEFAULT`].
+/// what has been gathered. Dynamic building ([`BuildAndValidate::run`](crate::BuildAndValidate::run))
+/// applies the same limit to the certificates its fetches add, not counting what the pool held when
+/// the run began, and stops with [`DynamicBuildStop::FetchLimit`](crate::DynamicBuildStop::FetchLimit)
+/// when they reach it. The default is [`PS_MAX_AIA_SIA_CERTS_DEFAULT`].
 pub static PS_MAX_AIA_SIA_CERTS: &str = "psMaxAiaSiaCerts";
 
 /// Default value for [`PS_MAX_AIA_SIA_CERTS`]: 2000, well above any realistic store while still

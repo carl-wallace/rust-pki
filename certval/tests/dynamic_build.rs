@@ -218,6 +218,45 @@ async fn exhausted_keeps_fetching_after_a_valid_path() {
 }
 
 #[tokio::test]
+async fn the_fetched_certificate_limit_counts_only_what_the_run_fetched() {
+    // The pool starts with `pooled` certificates; the target's caIssuers URI serves the intermediate.
+    async fn run(pooled: &[u8], limit: u64) -> (BuildOutcome, Vec<String>) {
+        let mut cps = settings();
+        cps.set_max_aia_sia_certs(limit);
+        let mut pe = environment();
+        let mut pool = CertSource::new();
+        if !pooled.is_empty() {
+            pool = pool_of(&pe, &cps, pooled);
+        }
+        pe.set_certificate_source(pool);
+        let mut fetcher = serving_the_intermediate();
+        let found = build_and_validate(
+            &mut pe,
+            &cps,
+            &target(),
+            StopAt::FirstValid,
+            &mut NoStapler,
+            &mut fetcher,
+        )
+        .await;
+        (found, fetcher.requested)
+    }
+
+    // At zero, the check before the first fetch stops the run, so nothing is fetched.
+    let (found, requested) = run(&[], 0).await;
+    assert!(!found.is_valid());
+    assert!(requested.is_empty());
+    assert_eq!(found.summary.unwrap().stop, DynamicBuildStop::FetchLimit);
+
+    // A pool that already holds as many certificates as the limit still fetches: only what the run
+    // adds counts, so a large merged store does not stop dynamic building before it starts.
+    let (found, requested) = run(EE, 1).await;
+    assert!(found.is_valid());
+    assert_eq!(requested, vec![CA_ISSUERS_URI.to_string()]);
+    assert_eq!(found.summary.unwrap().stop, DynamicBuildStop::Definitive);
+}
+
+#[tokio::test]
 async fn stops_when_a_fetch_adds_nothing() {
     let cps = settings();
     let mut pe = environment_with(CertSource::new());
