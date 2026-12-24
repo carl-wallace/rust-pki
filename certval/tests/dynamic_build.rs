@@ -147,6 +147,48 @@ async fn fetches_the_missing_intermediate_and_validates() {
     assert_eq!(paths.len(), 1);
 }
 
+/// Never finishes a fetch, so a run using it can only end by being dropped.
+struct NeverFinishes;
+
+impl CertificateFetcher for NeverFinishes {
+    async fn fetch(
+        &mut self,
+        _pe: &PkiEnvironment,
+        _uris: &[String],
+        _cert_source: &mut CertSource,
+    ) -> Result<()> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_run_dropped_mid_fetch_leaves_the_source_registered() {
+    // The pool holds only the target, so the first pass finds no path and the run fetches the
+    // target's caIssuers URI, where it waits until the timeout drops it.
+    let cps = settings();
+    let mut pe = environment();
+    let pool = pool_of(&pe, &cps, EE);
+    pe.set_certificate_source(pool);
+
+    let target = target();
+    let (mut stapler, mut fetcher) = (NoStapler, NeverFinishes);
+    let run = build_and_validate(
+        &mut pe,
+        &cps,
+        &target,
+        StopAt::FirstValid,
+        &mut stapler,
+        &mut fetcher,
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), run)
+            .await
+            .is_err()
+    );
+
+    assert_eq!(pe.certificate_source().map(CertSource::len), Some(1));
+}
+
 #[tokio::test]
 async fn exhausted_keeps_fetching_after_a_valid_path() {
     // The pool already holds the intermediate, so the first pass validates the path. Under
