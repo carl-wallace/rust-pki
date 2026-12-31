@@ -224,7 +224,7 @@ impl Relay {
 /// crate shares with an HTTP client; picking here means the handshake does not depend on what else
 /// happened to run first.
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// Accepts every certificate and verifies every handshake signature. See the module documentation
