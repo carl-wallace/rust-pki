@@ -160,15 +160,13 @@ mod tests {
     /// A run has to validate against a time, and in a build with no clock that time arrives from
     /// here or not at all. An unstated one is not a wider window: `check_validity` returns without
     /// consulting a validity period.
+    ///
+    /// The key is looked up as well as the value read, because a workspace build gives certval a
+    /// clock, and the accessor then answers with the current time when nothing was stated.
     #[test]
     fn a_request_that_states_no_settings_still_validates_against_a_time() {
-        let bare = CertificationPathSettings::default();
-        assert!(
-            bare.get_time_of_interest().is_disabled(),
-            "the premise of this test is that the bare default states no time"
-        );
-
         let settings = with_defaults(None);
+        assert!(settings.0.contains_key(PS_TIME_OF_INTEREST));
         assert!(!settings.get_time_of_interest().is_disabled());
     }
 

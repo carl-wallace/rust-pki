@@ -610,15 +610,15 @@ mod tests {
         assert!(check_limits(&limits, &acceptable).is_ok());
     }
 
-    /// The stamp is whatever the accessor resolves, unaltered. Here that is 0 — certval is built
-    /// without `std` in this crate, so settings stating no time of interest resolve to a disabled
-    /// one, the validity check is skipped, and `ValidationReport::time_of_interest` documents 0 as
+    /// The stamp is whatever the accessor resolves, unaltered. For a disabled time of interest that
+    /// is 0: the validity check is skipped, and `ValidationReport::time_of_interest` documents 0 as
     /// exactly that. The previous version replaced this 0 with the current time, which reported a
-    /// check the run had not made; a request reaching `/api/validate` no longer arrives this way
-    /// (`settings::defaults` states the time), but any other caller still can.
+    /// check the run had not made. It is set here rather than left unstated, which means disabled
+    /// only where certval is built without `std`, as this crate builds it.
     #[test]
     fn disabled_toi_test() {
         let mut settings = CertificationPathSettings::default();
+        settings.set_time_of_interest(TimeOfInterest::disabled());
         assert_eq!(time_of_interest(&settings), 0);
 
         settings.set_time_of_interest(TimeOfInterest::from_unix_secs(1_700_000_000).unwrap());

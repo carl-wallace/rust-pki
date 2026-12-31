@@ -385,6 +385,7 @@ fn generate_then_validate_one() -> Result<(), Box<dyn std::error::Error>> {
         let mut cmd = Command::new(cargo::cargo_bin!());
         cmd.arg("--cbor").arg("tests/examples/regen1.cbor");
         cmd.arg("-t").arg("tests/examples/ta_store_one");
+        cmd.arg("-i").arg("1749917849");
         cmd.arg("-s")
             .arg("tests/examples/disable_revocation_checking.json");
         cmd.arg("-e")
@@ -558,6 +559,7 @@ fn empty_cbor2() -> Result<(), Box<dyn std::error::Error>> {
         let mut cmd = Command::new(cargo::cargo_bin!());
         cmd.arg("--cbor").arg("tests/examples/empty.cbor");
         cmd.arg("-t").arg("tests/examples/2025/ta_store_one");
+        cmd.arg("-i").arg("1749917849");
         cmd.arg("-d").arg(dp.to_str().unwrap());
         cmd.arg("-y");
         cmd.arg("-s")
@@ -664,7 +666,7 @@ fn empty_cbor4() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(feature = "remote")]
     {
-        let dp = Path::new("tests/examples/downloads_empty_cbor3");
+        let dp = Path::new("tests/examples/downloads_empty_cbor4");
         if Path::exists(dp) {
             fs::remove_dir_all(dp).unwrap();
         }
@@ -777,6 +779,7 @@ fn absent_cbor2() -> Result<(), Box<dyn std::error::Error>> {
         // Same as above but with a blocklist that should deny the necessary URI to find path
         let mut cmd = Command::new(cargo::cargo_bin!());
         cmd.arg("-t").arg("tests/examples/2025/ta_store_one");
+        cmd.arg("-i").arg("1749917849");
         cmd.arg("-d").arg(dp.to_str().unwrap());
         cmd.arg("-s")
             .arg("tests/examples/disable_revocation_checking.json");
@@ -1063,7 +1066,7 @@ fn multi_pass_build() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 #[ignore = "live crl.disa.mil + repo.fpki.gov fetch; run with --ignored"]
 fn multi_pass_build_dynamic() -> Result<(), Box<dyn std::error::Error>> {
-    let p = Path::new("tests/examples/multipass.cbor");
+    let p = Path::new("tests/examples/multipass_dynamic.cbor");
     let dp = Path::new("tests/examples/downloads_multipass");
     if Path::exists(p) {
         fs::remove_file(p.to_str().unwrap())?;
@@ -1074,7 +1077,8 @@ fn multi_pass_build_dynamic() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(dp)?;
 
     let mut cmd = Command::new(cargo::cargo_bin!());
-    cmd.arg("--cbor").arg("tests/examples/multipass.cbor");
+    cmd.arg("--cbor")
+        .arg("tests/examples/multipass_dynamic.cbor");
     cmd.arg("-t").arg("tests/examples/ta_store_build_test");
     cmd.arg("-c").arg("tests/examples/build_test");
     cmd.arg("-d").arg(dp.to_str().unwrap());
