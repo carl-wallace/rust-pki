@@ -6,7 +6,7 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 and are retained as history. None was published to crates.io. For what the crate does now,
 see the most recent entry.*
 
-## [0.2.0-rc.7] - 2026-12-31
+## [0.2.0-rc.7] - 2027-01-02
 
 ### Fixed
 - Requires x509-cert 0.3.2, which corrects the IssuingDistributionPoint OID used in CRLs.

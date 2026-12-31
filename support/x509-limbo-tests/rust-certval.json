@@ -48770,7 +48770,7 @@
     {
       "id": "bettertls::pathbuilding::tc46",
       "actual_result": "FAILURE",
-      "context": "[]: []"
+      "context": "[]: [\"validate_path failed with PathValidation(InvalidBasicConstraints)\"]"
     },
     {
       "id": "bettertls::pathbuilding::tc47",
