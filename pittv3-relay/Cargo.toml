@@ -29,10 +29,10 @@ log = { version = "0.4.33" }
 # one TLS backend rather than two.
 reqwest = { version = "0.13.4" }
 # The handshake that takes a server's certificates is made here rather than through the HTTP client,
-# which reports only what it retrieved and never who presented it. `ring` is named rather than left
+# which reports only what it retrieved and never who presented it. `aws_lc_rs` is named rather than left
 # to the default so the provider does not depend on which crate in the workspace resolved first.
-rustls = { version = "0.23.46", default-features = false, features = ["logging", "ring", "std", "tls12"] }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["logging", "ring", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 serde = { version = "1.0.228", features = ["derive"] }
 # Encoding only, and the same crate the rest of the workspace uses so one resolves. Recognizing
 # base64 is not knowing what a certificate is: some DoD and FPKI tools publish artifacts as bare
