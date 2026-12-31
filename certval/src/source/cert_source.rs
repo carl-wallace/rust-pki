@@ -399,66 +399,6 @@ pub struct BuffersAndPaths {
     pub partial_paths: PartialPaths,
 }
 
-#[cfg(test)]
-mod der_encoding_tests {
-    use super::CertFile;
-    // Spelled out because this module builds without `std`: the prelude that would supply these is
-    // not there, and `--all-features` hides it by pulling in a shape where it is.
-    use alloc::string::ToString;
-    use alloc::vec;
-    use alloc::vec::Vec;
-
-    /// A certificate is written as a CBOR byte string, not as one integer per octet.
-    ///
-    /// Asserted on the bytes rather than through a round trip, because a round trip passes either
-    /// way -- which is exactly how the sequence encoding went unnoticed.
-    #[test]
-    fn a_certificate_is_written_as_a_byte_string() {
-        let cf = CertFile {
-            filename: "c".to_string(),
-            bytes: vec![0x30, 0x82, 0xff, 0x00],
-        };
-        let mut out = vec![];
-        ciborium::into_writer(&cf, &mut out).unwrap();
-        // 0x44 is a 4-byte string; 0x84 would be a 4-element array.
-        assert!(
-            out.windows(5).any(|w| w == [0x44, 0x30, 0x82, 0xff, 0x00]),
-            "DER was not written as a byte string: {out:02x?}"
-        );
-    }
-
-    /// Stores written before that change are still read: every `.cbor` generated up to this point
-    /// holds a sequence, and a reader that rejected one would mean a flag day.
-    #[test]
-    fn a_certificate_written_as_a_sequence_is_still_read() {
-        // {"filename": "c", "bytes": [0x30, 0x82, 0xff, 0x00]} -- the old encoding, by hand.
-        let old: Vec<u8> = vec![
-            0xa2, 0x68, b'f', b'i', b'l', b'e', b'n', b'a', b'm', b'e', 0x61, b'c', 0x65, b'b',
-            b'y', b't', b'e', b's', 0x84, 0x18, 0x30, 0x18, 0x82, 0x18, 0xff, 0x00,
-        ];
-        let cf: CertFile = ciborium::from_reader(old.as_slice()).unwrap();
-        assert_eq!(cf.filename, "c");
-        assert_eq!(cf.bytes, vec![0x30, 0x82, 0xff, 0x00]);
-    }
-
-    /// Round-tripping the new encoding still works, and is smaller than the old one.
-    #[test]
-    fn the_new_encoding_round_trips_and_is_smaller() {
-        let bytes: Vec<u8> = (0..=255u8).collect();
-        let cf = CertFile {
-            filename: "c".to_string(),
-            bytes: bytes.clone(),
-        };
-        let mut new = vec![];
-        ciborium::into_writer(&cf, &mut new).unwrap();
-        let back: CertFile = ciborium::from_reader(new.as_slice()).unwrap();
-        assert_eq!(back.bytes, bytes);
-        // The old encoding spends two bytes on every octet of 24 or more.
-        let old_len = new.len() + bytes.iter().filter(|b| **b >= 24).count();
-        assert!(new.len() < old_len, "{} !< {old_len}", new.len());
-    }
-}
-
 /// Type used to represent partial certification paths in [`BuffersAndPaths`] struct
 pub type PartialPaths = Vec<BTreeMap<String, Vec<Vec<usize>>>>;
 
@@ -2940,4 +2880,64 @@ fn partial_paths_accessor_reports_the_stored_graph() {
     assert_eq!(source.num_partial_paths(), 0);
     assert!(source.path_rows().is_empty());
     assert!(source.cert_rows().is_empty());
+}
+
+#[cfg(test)]
+mod der_encoding_tests {
+    use super::CertFile;
+    // Spelled out because this module builds without `std`: the prelude that would supply these is
+    // not there, and `--all-features` hides it by pulling in a shape where it is.
+    use alloc::string::ToString;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    /// A certificate is written as a CBOR byte string, not as one integer per octet.
+    ///
+    /// Asserted on the bytes rather than through a round trip, because a round trip passes either
+    /// way -- which is exactly how the sequence encoding went unnoticed.
+    #[test]
+    fn a_certificate_is_written_as_a_byte_string() {
+        let cf = CertFile {
+            filename: "c".to_string(),
+            bytes: vec![0x30, 0x82, 0xff, 0x00],
+        };
+        let mut out = vec![];
+        ciborium::into_writer(&cf, &mut out).unwrap();
+        // 0x44 is a 4-byte string; 0x84 would be a 4-element array.
+        assert!(
+            out.windows(5).any(|w| w == [0x44, 0x30, 0x82, 0xff, 0x00]),
+            "DER was not written as a byte string: {out:02x?}"
+        );
+    }
+
+    /// Stores written before that change are still read: every `.cbor` generated up to this point
+    /// holds a sequence, and a reader that rejected one would mean a flag day.
+    #[test]
+    fn a_certificate_written_as_a_sequence_is_still_read() {
+        // {"filename": "c", "bytes": [0x30, 0x82, 0xff, 0x00]} -- the old encoding, by hand.
+        let old: Vec<u8> = vec![
+            0xa2, 0x68, b'f', b'i', b'l', b'e', b'n', b'a', b'm', b'e', 0x61, b'c', 0x65, b'b',
+            b'y', b't', b'e', b's', 0x84, 0x18, 0x30, 0x18, 0x82, 0x18, 0xff, 0x00,
+        ];
+        let cf: CertFile = ciborium::from_reader(old.as_slice()).unwrap();
+        assert_eq!(cf.filename, "c");
+        assert_eq!(cf.bytes, vec![0x30, 0x82, 0xff, 0x00]);
+    }
+
+    /// Round-tripping the new encoding still works, and is smaller than the old one.
+    #[test]
+    fn the_new_encoding_round_trips_and_is_smaller() {
+        let bytes: Vec<u8> = (0..=255u8).collect();
+        let cf = CertFile {
+            filename: "c".to_string(),
+            bytes: bytes.clone(),
+        };
+        let mut new = vec![];
+        ciborium::into_writer(&cf, &mut new).unwrap();
+        let back: CertFile = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(back.bytes, bytes);
+        // The old encoding spends two bytes on every octet of 24 or more.
+        let old_len = new.len() + bytes.iter().filter(|b| **b >= 24).count();
+        assert!(new.len() < old_len, "{} !< {old_len}", new.len());
+    }
 }
