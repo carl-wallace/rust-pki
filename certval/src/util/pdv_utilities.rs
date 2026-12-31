@@ -1444,13 +1444,14 @@ struct SignedDataDeferAll {
 /// contract. Available in no_std.
 pub fn decode_pem_to_ders(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     let text = String::from_utf8_lossy(bytes);
-    // No PEM armor anywhere: a certs-only PKCS#7 container fans out into its certificates, and
-    // anything else defers to the single-object decoder (handles bare DER and passthrough).
+    // No PEM armor anywhere: one object, in DER or bare base64. A certs-only PKCS#7 container fans
+    // out into its certificates; anything else is returned as decoded, for the caller to parse.
     if !text.contains("-----BEGIN") {
-        if let Some(certs) = certs_from_signed_data(bytes) {
-            return Ok(certs);
-        }
-        return Ok(alloc::vec![decode_pem_to_der(bytes)?]);
+        let der = decode_pem_to_der(bytes)?;
+        return Ok(match certs_from_signed_data(&der) {
+            Some(certs) => certs,
+            None => alloc::vec![der],
+        });
     }
 
     let mut ders: Vec<Vec<u8>> = Vec::new();
