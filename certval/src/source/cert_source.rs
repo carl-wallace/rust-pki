@@ -402,6 +402,10 @@ pub struct BuffersAndPaths {
 /// Type used to represent partial certification paths in [`BuffersAndPaths`] struct
 pub type PartialPaths = Vec<BTreeMap<String, Vec<Vec<usize>>>>;
 
+/// The signatures one build of partial paths has verified: whether the certificate at the first
+/// position verifies with the key of the one at the second.
+type CheckedSignatures = BTreeMap<(usize, usize), bool>;
+
 /// Rejects a set of buffers and paths whose paths name a certificate the buffers do not contain.
 ///
 /// A partial path is a list of positions in `buffers`, and nothing in the serialized form ties the
@@ -1221,7 +1225,7 @@ impl CertSource {
 
         partial_paths.clear();
 
-        self.find_all_partial_paths_internal(pe, cps, 0);
+        self.find_all_partial_paths_internal(pe, cps, 0, &mut CheckedSignatures::new());
         self.paths_complete_up_to = self.certs.len();
     }
 
@@ -1257,6 +1261,7 @@ impl CertSource {
 
         // Rows hold paths of one more CA certificate each, up to the full builder's limit.
         let max_rows = usize::from(PS_MAX_PATH_LENGTH_CONSTRAINT - 1);
+        let mut checked = CheckedSignatures::new();
         let mut row = 0;
         while row < max_rows {
             // A path is new exactly when it includes an appended certificate, so a new path is
@@ -1287,7 +1292,18 @@ impl CertSource {
                             if !appended && !prefix.iter().any(|i| *i >= start) {
                                 continue;
                             }
-                            if self.extends_partial_path(pe, cps, cert, &defer_cert, prefix) {
+                            let Some(issuer_index) = prefix.last() else {
+                                continue;
+                            };
+                            if self.extends_partial_path(cps, cert, prefix)
+                                && self.signed_by(
+                                    pe,
+                                    &defer_cert,
+                                    index,
+                                    *issuer_index,
+                                    &mut checked,
+                                )
+                            {
                                 let mut path = prefix.clone();
                                 path.push(index);
                                 add_partial_path(&mut additions, hex_skid_from_cert(cert), path);
@@ -1672,6 +1688,7 @@ impl CertSource {
         pe: &PkiEnvironment,
         cps: &CertificationPathSettings,
         pass: u8,
+        checked: &mut CheckedSignatures,
     ) {
         // Instantiate a map that will aggregate paths built relative to the 0th or pass-1 row in
         // self.buffers_and_paths.partial_paths, if any.
@@ -1704,13 +1721,18 @@ impl CertSource {
                                 continue;
                             }
                             for prospective_path in &last_row[&k] {
-                                if self.extends_partial_path(
-                                    pe,
-                                    cps,
-                                    cur_cert,
-                                    &defer_cert,
-                                    prospective_path,
-                                ) {
+                                let Some(issuer_index) = prospective_path.last() else {
+                                    continue;
+                                };
+                                if self.extends_partial_path(cps, cur_cert, prospective_path)
+                                    && self.signed_by(
+                                        pe,
+                                        &defer_cert,
+                                        cur_cert_index,
+                                        *issuer_index,
+                                        checked,
+                                    )
+                                {
                                     let mut new_path = prospective_path.clone();
                                     new_path.push(cur_cert_index);
                                     add_partial_path(
@@ -1729,7 +1751,7 @@ impl CertSource {
             self.buffers_and_paths.partial_paths.push(new_additions);
             // 13 because the number of passes does not count TA or target
             if (PS_MAX_PATH_LENGTH_CONSTRAINT - 2) > pass {
-                self.find_all_partial_paths_internal(pe, cps, pass + 1);
+                self.find_all_partial_paths_internal(pe, cps, pass + 1, checked);
             }
         }
     }
@@ -1764,14 +1786,12 @@ impl CertSource {
 
     /// Whether `cert` extends the partial path `prefix`: the path's length constraint is not
     /// exhausted, `cert` names the path's last certificate as its issuer, the names and validity
-    /// along the path hold, `cert`'s signature verifies with that certificate's key, and `cert`'s
-    /// key does not already appear on the path.
+    /// along the path hold, and `cert`'s key does not already appear on the path. Whether `cert`'s
+    /// signature verifies does not depend on the path, so [`signed_by`](Self::signed_by) answers it.
     fn extends_partial_path(
         &self,
-        pe: &PkiEnvironment,
         cps: &CertificationPathSettings,
         cert: &PDVCertificate,
-        defer_cert: &DeferDecodeSigned,
         prefix: &[usize],
     ) -> bool {
         let Some(Some(issuer)) = prefix.last().and_then(|i| self.certs.get(*i)) else {
@@ -1787,23 +1807,40 @@ impl CertSource {
         // should path settings be used more generally than time of interest? Not doing that at
         // present because policy and name constraints are more variable than use of current time
         // as time of interest
-        if !(compare_names(
+        compare_names(
             cert.decoded().tbs_certificate().issuer(),
             issuer.decoded().tbs_certificate().subject(),
         ) && self.check_names_in_partial_path(prefix)
-            && self.check_validity_in_partial_path(prefix, cps))
-        {
-            return false;
-        }
-        pe.verify_signature_message(
-            pe,
-            &defer_cert.tbs_field,
-            cert.decoded().signature(),
-            cert.decoded().tbs_certificate().signature(),
-            issuer.as_ref().tbs_certificate().subject_public_key_info(),
-        )
-        .is_ok()
+            && self.check_validity_in_partial_path(prefix, cps)
             && !self.pub_key_in_path(cert, prefix)
+    }
+
+    /// Whether the certificate at `index`, whose signed fields are `defer_cert`, verifies with the
+    /// key of the certificate at `issuer_index`. `checked` holds the answers one build has so far,
+    /// so each pair is verified once however many partial paths it is on.
+    fn signed_by(
+        &self,
+        pe: &PkiEnvironment,
+        defer_cert: &DeferDecodeSigned,
+        index: usize,
+        issuer_index: usize,
+        checked: &mut CheckedSignatures,
+    ) -> bool {
+        *checked.entry((index, issuer_index)).or_insert_with(|| {
+            let (Some(Some(cert)), Some(Some(issuer))) =
+                (self.certs.get(index), self.certs.get(issuer_index))
+            else {
+                return false;
+            };
+            pe.verify_signature_message(
+                pe,
+                &defer_cert.tbs_field,
+                cert.decoded().signature(),
+                cert.decoded().tbs_certificate().signature(),
+                issuer.decoded().tbs_certificate().subject_public_key_info(),
+            )
+            .is_ok()
+        })
     }
 }
 
