@@ -6,7 +6,7 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 and are retained as history. None was published to crates.io. For what the crate does now,
 see the most recent entry.*
 
-## [Unreleased]
+## [0.2.0-rc.7] - 2026-12-31
 
 ### Fixed
 - Requires x509-cert 0.3.2, which corrects the IssuingDistributionPoint OID used in CRLs.
@@ -47,6 +47,8 @@ see the most recent entry.*
   `rsa` feature. The PKCS #1 public-key format parser remains available without bundled
   RSA arithmetic; the configured minimum for trust-anchor and intermediate CA signing
   keys is still enforced with an external provider.
+- Building partial paths verifies each certificate against each possible issuer once, rather than
+  once for every path the two are on.
 
 ### Compatibility and migration
 - Ordinary default-feature builds retain the bundled callback behavior. Existing
