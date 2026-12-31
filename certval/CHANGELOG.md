@@ -6,7 +6,7 @@ an increase to the minimum supported Rust version is not treated as a breaking c
 and are retained as history. None was published to crates.io. For what the crate does now,
 see the most recent entry.*
 
-## [0.2.0-rc.7] - 2026-12-31
+## [0.2.0-rc.7] - 2027-01-02
 
 ### Fixed
 - Requires x509-cert 0.3.2, which corrects the IssuingDistributionPoint OID used in CRLs.
@@ -31,6 +31,8 @@ see the most recent entry.*
   adds during a run are no longer erased, and writes its state files only when a fetch changes them.
 - `decode_pem_to_ders` returns the certificates in a certs-only PKCS #7 message that is in base64
   without PEM armor, as EST servers return one, or is followed by extra bytes, such as a newline.
+- Path building for a target without a usable authority key identifier tries every CA that has the
+  issuer's name, rather than the first one found.
 
 ### Added
 - `prepare_paths` builds the paths to a target from certificates the caller holds, such as those a

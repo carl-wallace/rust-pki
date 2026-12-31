@@ -146,6 +146,42 @@ fn an_anchor_given_a_new_key_under_its_name_is_reached_through_the_rollover_cert
     assert_eq!(valid[0].intermediates[0].as_bytes(), OLD_WITH_NEW);
 }
 
+/// Two CAs have the target's issuer name, and nothing in the target says which key signed it. The
+/// path through the one that did is found whichever comes first.
+#[test]
+fn every_ca_with_the_issuers_name_is_tried_for_a_target_without_a_key_identifier() {
+    let pe = environment(TA);
+    let cps = settings_at(TIME_OF_INTEREST);
+    let through_both = [NEW_KEY_CA, OLD_WITH_NEW];
+    let is_through_both = |path: &&CertificationPath| {
+        path.intermediates
+            .iter()
+            .map(PDVCertificate::as_bytes)
+            .eq(through_both)
+    };
+
+    // The target as issued has a key identifier, and this is its path.
+    let paths = prepare_paths(&pe, &cps, &certificate(OLD_KEY_EE), &through_both).unwrap();
+    let path = paths.iter().find(is_through_both).unwrap();
+    assert!(validates(&pe, &cps, path));
+
+    // Its authority key identifier extension is given an unassigned OID, 2.5.29.127. That breaks its
+    // signature, which is not verified until a path is validated.
+    const AUTHORITY_KEY_IDENTIFIER: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x23];
+    let mut without = OLD_KEY_EE.to_vec();
+    let at = without
+        .windows(AUTHORITY_KEY_IDENTIFIER.len())
+        .position(|bytes| bytes == AUTHORITY_KEY_IDENTIFIER)
+        .unwrap();
+    without[at + 4] = 0x7f;
+    let target = certificate(&without);
+
+    for pile in [[NEW_KEY_CA, OLD_WITH_NEW], [OLD_WITH_NEW, NEW_KEY_CA]] {
+        let paths = prepare_paths(&pe, &cps, &target, &pile).unwrap();
+        assert!(paths.iter().any(|path| is_through_both(&path)));
+    }
+}
+
 #[test]
 fn a_target_outside_the_time_of_interest_is_an_error() {
     let pe = environment(TA);

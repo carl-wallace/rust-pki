@@ -1888,12 +1888,13 @@ impl CertificateSource for CertSource {
             paths.push(path);
         }
 
-        let mut akid_hex = "".to_string();
+        // The key identifiers an issuer of the target may have.
+        let mut issuer_key_ids = vec![];
         let mut name_vec = vec![target.decoded().tbs_certificate().issuer()];
         let akid_ext = target.get_extension(&ID_CE_AUTHORITY_KEY_IDENTIFIER);
         if let Ok(Some(PDVExtension::AuthorityKeyIdentifier(akid))) = akid_ext {
             if let Some(kid) = &akid.key_identifier {
-                akid_hex = buffer_to_hex(kid.as_bytes());
+                issuer_key_ids.push(buffer_to_hex(kid.as_bytes()));
             } else if let Some(names) = &akid.authority_cert_issuer {
                 for n in names {
                     if let GeneralName::DirectoryName(dn) = n {
@@ -1908,12 +1909,11 @@ impl CertificateSource for CertSource {
         let mut ii = 0;
         while ii < 2 {
             ii += 1;
-            if !akid_hex.is_empty() {
+            if !issuer_key_ids.is_empty() {
                 let partial_paths = &self.buffers_and_paths.partial_paths;
 
                 for p in partial_paths.iter() {
-                    if p.contains_key(&akid_hex) {
-                        let indices_vec = &p[&akid_hex];
+                    for indices_vec in issuer_key_ids.iter().filter_map(|id| p.get(id)) {
                         for indices in indices_vec {
                             if !above_threshold(indices, threshold) {
                                 continue;
@@ -2010,28 +2010,25 @@ impl CertificateSource for CertSource {
                 );
             }
 
-            if akid_hex.is_empty() || paths_count == paths.len() {
-                // try to use name map to find AKID
-                let mut changed = false;
+            if issuer_key_ids.is_empty() || paths_count == paths.len() {
+                // Use the key identifier of every certificate that has the issuer's name. Several may,
+                // and which of them issued the target is not known until a path is validated.
+                issuer_key_ids.clear();
                 for n in &name_vec {
                     let name_str = name_to_string(n);
-                    if self.name_map.contains_key(&name_str) {
-                        for i in &self.name_map[&name_str] {
-                            if let Some(Some(cert)) = self.certs.get(*i) {
-                                let skid = hex_skid_from_cert(cert);
-                                if !skid.is_empty() {
-                                    debug!(
-                                        "Using calculated key identifier in lieu of AKID for {name_str}"
-                                    );
-                                    akid_hex = skid;
-                                    changed = true;
-                                    break;
-                                }
+                    for i in self.name_map.get(&name_str).into_iter().flatten() {
+                        if let Some(Some(cert)) = self.certs.get(*i) {
+                            let skid = hex_skid_from_cert(cert);
+                            if !skid.is_empty() && !issuer_key_ids.contains(&skid) {
+                                debug!(
+                                    "Using calculated key identifier in lieu of AKID for {name_str}"
+                                );
+                                issuer_key_ids.push(skid);
                             }
                         }
                     }
                 }
-                if !changed {
+                if issuer_key_ids.is_empty() {
                     ii = 2;
                 }
             }
