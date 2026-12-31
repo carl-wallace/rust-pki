@@ -13,8 +13,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use certval::*;
+use der::{asn1::BitString, Encode};
+use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 
 const CERTS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -316,4 +319,76 @@ fn expanding_through_a_cross_certificate_matches_a_full_build() {
         );
         assert_eq!(expected, expanded(&pe, &cps, &order, 1));
     }
+}
+
+/// The signature verifications an environment has performed: how many times each signed value was
+/// checked against each key.
+type Checks = Arc<Mutex<BTreeMap<(Vec<u8>, Vec<u8>), usize>>>;
+
+/// An environment like [`environment`] that counts the signatures it verifies.
+fn counting_environment() -> (PkiEnvironment, Checks) {
+    let checks = Checks::default();
+    let counted = checks.clone();
+    let verifier = environment();
+    let mut pe = environment();
+    pe.clear_verify_signature_message_callbacks();
+    pe.add_verify_signature_message_callback(
+        move |_: &PkiEnvironment,
+              message: &[u8],
+              signature: &BitString,
+              algorithm: &AlgorithmIdentifierOwned,
+              spki: &SubjectPublicKeyInfoOwned| {
+            *counted
+                .lock()
+                .unwrap()
+                .entry((message.to_vec(), spki.to_der().unwrap()))
+                .or_default() += 1;
+            verifier.verify_signature_message(&verifier, message, signature, algorithm, spki)
+        },
+    );
+    (pe, checks)
+}
+
+/// A certificate is verified against each possible issuer once in a build, however many partial
+/// paths the two are on. A key may be verified against once for each certificate that holds it: one
+/// in the pool, or the trust anchor.
+#[test]
+fn a_build_verifies_each_certificate_against_each_issuer_once() {
+    let cps = settings();
+    let files = files();
+    let mut holders: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    for bytes in files
+        .iter()
+        .map(|f| std::fs::read(f).unwrap())
+        .chain([TA.to_vec()])
+    {
+        // The builder leaves out what does not parse.
+        let Ok(cert) = PDVCertificate::try_from(bytes.as_slice()) else {
+            continue;
+        };
+        let spki = cert.decoded().tbs_certificate().subject_public_key_info();
+        *holders.entry(spki.to_der().unwrap()).or_default() += 1;
+    }
+    let assert_once = |checks: &Checks| {
+        let checks = checks.lock().unwrap();
+        assert!(!checks.is_empty());
+        for ((_, spki), count) in checks.iter() {
+            assert!(*count <= holders[spki], "{count} checks against one key");
+        }
+    };
+
+    let (pe, checks) = counting_environment();
+    full_build(&pe, &cps, &files);
+    assert_once(&checks);
+
+    let (pe, checks) = counting_environment();
+    let mut source = CertSource::new();
+    push_all(&mut source, &files[..1]);
+    source.initialize(&cps).unwrap();
+    source.find_all_partial_paths(&pe, &cps);
+    checks.lock().unwrap().clear();
+    push_all(&mut source, &files[1..]);
+    source.initialize(&cps).unwrap();
+    source.expand_partial_paths(&pe, &cps);
+    assert_once(&checks);
 }
