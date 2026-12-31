@@ -29,8 +29,12 @@ see the most recent entry.*
   follow the scheme directly, so a later `://` cannot supply a host.
 - `HttpCertificateFetcher` re-reads the URI blocklist before each fetch, so entries CRL retrieval
   adds during a run are no longer erased, and writes its state files only when a fetch changes them.
+- `decode_pem_to_ders` returns the certificates in a certs-only PKCS #7 message that is in base64
+  without PEM armor, as EST servers return one, or is followed by extra bytes, such as a newline.
 
 ### Added
+- `prepare_paths` builds the paths to a target from certificates the caller holds, such as those a
+  signed message carried, without registering them on the `PkiEnvironment`.
 - Dynamic building stops with `DynamicBuildStop::FetchLimit` once its fetches have added
   `PS_MAX_AIA_SIA_CERTS` certificates. Certificates the pool held when the run began are not
   counted.

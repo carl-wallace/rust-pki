@@ -173,11 +173,23 @@ pub(crate) struct BuildAndValidateState<'a, S, O> {
 /// Builds and validates certification paths for a set of targets, telling an observer about each.
 /// See the [module documentation](self) for how a caller takes part.
 ///
-/// ```ignore
+/// ```
+/// # use certval::*;
+/// # async fn example(
+/// #     mut pe: PkiEnvironment,
+/// #     cps: CertificationPathSettings,
+/// #     merged_stores: CertSource,
+/// #     targets: Vec<PDVCertificate>,
+/// #     mut stapled: impl Stapler,
+/// #     mut reporter: impl BuildObserver,
+/// #     mut http: impl CertificateFetcher,
+/// # ) -> DynamicBuildSummary {
 /// pe.set_certificate_source(merged_stores);
 /// let summary = BuildAndValidate::new(cps, StopAt::FirstValid)
 ///     .run(&mut pe, &targets, &mut stapled, &mut reporter, &mut http)
 ///     .await;
+/// # summary
+/// # }
 /// ```
 ///
 /// Holds what a run judges paths by: the settings and when a target is settled. What each path

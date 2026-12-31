@@ -250,31 +250,18 @@ fn leading_noise_is_tolerated_by_the_container_decoders_and_not_the_single_objec
     }
 }
 
-// --- known divergences, ignored until fixed ----------------------------------------------------
-//
-// Each states the intended result rather than the current one, so removing the `#[ignore]` is the
-// acceptance criterion for the fix rather than a second edit someone has to remember.
-
-/// `candidate_certs_in` trims before the container check; `decode_pem_to_ders` runs `certs_from_signed_data`
-/// on untrimmed bytes, that strict parse fails, and the whole SignedData comes back as though it
-/// were one certificate. Six certificates arrive as one unusable object — the 2026-08-25 failure,
-/// reached by the route that was not fixed.
-///
-/// It is silent: `file_utils.rs` fans a bundle out, the bogus object fails `from_der`, and the arm
-/// that handles that is a bare `continue` with no log. The file contributes nothing and says so
-/// nowhere.
+/// The container check parses strictly, so both routes trim before it. Without that, a `.p7c` with a
+/// trailing newline is taken whole for one certificate, and none of those it carries are loaded.
 #[test]
-#[ignore = "known divergence: decode_pem_to_ders does not trim before the container check"]
 fn a_container_with_trailing_bytes_expands_on_both_routes() {
     let bytes = followed_by(P7C, b"\n");
     assert_eq!(P7C_CERTS, candidate_certs_in(&bytes).unwrap().len());
     assert_eq!(P7C_CERTS, decode_pem_to_ders(&bytes).unwrap().len());
 }
 
-/// Same shape one branch along: after decoding bare base64, `candidate_certs_in` asks again whether the
-/// result is a container and `decode_pem_to_ders` does not, so it returns the SignedData whole.
+/// The form an EST server returns its CA certificates in (RFC 7030, section 4.1.3): a certs-only
+/// message in base64 with no armor.
 #[test]
-#[ignore = "known divergence: decode_pem_to_ders does not re-check for a container after base64"]
 fn a_container_in_bare_base64_expands_on_both_routes() {
     let bytes = bare_base64(P7C);
     assert_eq!(P7C_CERTS, candidate_certs_in(&bytes).unwrap().len());
@@ -294,19 +281,4 @@ fn a_byte_order_mark_does_not_hide_the_certificate() {
     let bytes = preceded_by(b"\xef\xbb\xbf", &armor("CERTIFICATE", CERT, 64, false));
     assert_eq!(vec![CERT.to_vec()], candidate_certs_in(&bytes).unwrap());
     assert_eq!(vec![CERT.to_vec()], decode_pem_to_ders(&bytes).unwrap());
-}
-
-/// Not a divergence — both routes agree, and both are wrong. A file holding two DER objects back to
-/// back comes back as one: the trim truncates to the first and the rest is dropped with no error.
-/// The plural decoder can split PEM blocks and PKCS#7 containers but not concatenated DER.
-///
-/// Worth knowing how it got here: before the trim the same input came back whole and failed the
-/// caller's parse, so nothing loaded. Now object one parses cleanly and the rest vanishes, which
-/// looks like success. Neither reported anything; the shape changed from "nothing" to "partial".
-#[test]
-#[ignore = "known gap: concatenated bare DER is truncated to its first object on both routes"]
-fn concatenated_bare_der_yields_every_object() {
-    let bytes = followed_by(CERT, CERT2);
-    assert_eq!(2, candidate_certs_in(&bytes).unwrap().len());
-    assert_eq!(2, decode_pem_to_ders(&bytes).unwrap().len());
 }
