@@ -2153,6 +2153,44 @@ impl CertificateSource for CertSource {
     }
 }
 
+/// Builds the certification paths from the trust anchors registered on `pe` to `target` that `certs`
+/// make possible, for a caller that holds the intermediate certificates itself, such as those a
+/// signed message carried.
+///
+/// Each item of `certs` is a DER-encoded certificate. Order does not matter. One that cannot be
+/// parsed, or is not valid at the time of interest in `cps`, is logged and not used.
+///
+/// Only `certs` supply intermediates: the certificate sources registered on `pe` are not consulted,
+/// `pe` is not changed, and nothing is fetched. To build with the certificates `pe` holds, use
+/// [`build_and_validate_local`](crate::build_and_validate_local).
+///
+/// The paths have not been validated; pass each to [`PkiEnvironment::validate_path`] or
+/// [`validate_one_path_local`](crate::validate_one_path_local). An empty vector means that no path
+/// was found. An error means that `target` is not valid at the time of interest.
+///
+/// Signatures are verified as paths are found, so the work grows with the number of ways `certs`
+/// chain together. A caller that takes them from an untrusted peer should limit how many it passes.
+pub fn prepare_paths(
+    pe: &PkiEnvironment,
+    cps: &CertificationPathSettings,
+    target: &PDVCertificate,
+    certs: &[impl AsRef<[u8]>],
+) -> Result<Vec<CertificationPath>> {
+    let mut source = CertSource::new();
+    for (i, cert) in certs.iter().enumerate() {
+        source.push(CertFile {
+            filename: format!("certificate {i}"),
+            bytes: cert.as_ref().to_vec(),
+        });
+    }
+    source.initialize(cps)?;
+    source.find_all_partial_paths(pe, cps);
+
+    let mut paths = vec![];
+    source.get_paths_for_target(pe, target, &mut paths, 0, cps.get_time_of_interest())?;
+    Ok(paths)
+}
+
 fn above_threshold(v: &[usize], t: usize) -> bool {
     if 0 == t {
         return true;
