@@ -57,9 +57,9 @@ const TITLE: &str = concat!("PITTv3 ", env!("CARGO_PKG_VERSION"));
 /// `None` on any failure: an application that will not start because its icon did not decode is a
 /// worse outcome than one wearing the toolkit's default.
 fn window_icon() -> Option<Icon> {
-    let decoder = png::Decoder::new(include_bytes!("../assets/pittv3.png").as_slice());
+    let decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/pittv3.png")));
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()];
+    let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
         return None;
